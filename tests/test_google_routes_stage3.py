@@ -210,6 +210,126 @@ async def test_partial_element_failures(google_routes):
         await svc.distances_from_origin([(1.0, 1.0), (2.0, 2.0)], 3.0, 3.0)
 
 
+# -------------------------
+# B2. Route matrix element status handling (google.rpc.Status)
+# -------------------------
+@pytest.mark.anyio
+async def test_matrix_status_code_zero_with_route_exists_succeeds(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 1, "destinationIndex": 0, "status": {"code": 0}, "condition": "ROUTE_EXISTS", "distanceMeters": 2000, "duration": "120s"},
+        {"originIndex": 0, "destinationIndex": 0, "status": {}, "condition": "ROUTE_EXISTS", "distanceMeters": 1000, "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    results = await svc.distances_from_origin([(1.0, 1.0), (2.0, 2.0)], 3.0, 3.0)
+    assert [r.distance_km for r in results] == [1.0, 2.0]
+
+
+@pytest.mark.anyio
+async def test_matrix_status_string_ok_succeeds(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": "OK", "condition": "ROUTE_EXISTS", "distanceMeters": 1000, "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    results = await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+    assert results[0].distance_km == 1.0
+
+
+@pytest.mark.anyio
+async def test_matrix_non_zero_status_code_raises_typed_error(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 7, "message": "denied"}, "condition": "ROUTE_EXISTS", "distanceMeters": 1000, "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises(map_base.InvalidCredentialsError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_resource_exhausted_code_maps_to_rate_limit(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 8, "message": "quota exceeded"}, "condition": "ROUTE_EXISTS", "distanceMeters": 1000, "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises((map_base.BillingOrQuotaError, map_base.ProviderRateLimitedError)):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_not_found_status_code_raises_no_route(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 5, "message": "not found"}, "condition": "ROUTE_NOT_FOUND"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises(map_base.NoRouteFoundError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_route_not_found_condition_evaluated_with_ok_status(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 0}, "condition": "ROUTE_NOT_FOUND", "distanceMeters": 1000, "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises(map_base.NoRouteFoundError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_request_level_status_error_without_origin_index(google_routes):
+    svc = google_routes()
+    _install_client(svc, [_Resp(200, _matrix_payload([{"status": {"code": 7, "message": "bad key"}}]))])
+    with pytest.raises(map_base.InvalidCredentialsError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_request_level_error_object_without_origin_index(google_routes):
+    svc = google_routes()
+    _install_client(svc, [_Resp(200, _matrix_payload([{"error": {"code": 3, "message": "bad request"}}]))])
+    with pytest.raises(map_base.MapProviderError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_malformed_status_object_rejected(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"message": "no code"}, "condition": "ROUTE_EXISTS", "distanceMeters": 1000, "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises(map_base.MalformedProviderResponseError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_ok_status_still_requires_route_fields(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 0}, "condition": "ROUTE_EXISTS", "duration": "60s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises(map_base.MalformedProviderResponseError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
+@pytest.mark.anyio
+async def test_matrix_duplicate_origin_index_rejected(google_routes):
+    svc = google_routes()
+    elements = [
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 0}, "condition": "ROUTE_EXISTS", "distanceMeters": 1000, "duration": "60s"},
+        {"originIndex": 0, "destinationIndex": 0, "status": {"code": 0}, "condition": "ROUTE_EXISTS", "distanceMeters": 2000, "duration": "120s"},
+    ]
+    _install_client(svc, [_Resp(200, _matrix_payload(elements))])
+    with pytest.raises(map_base.MalformedProviderResponseError):
+        await svc.distances_from_origin([(1.0, 1.0)], 3.0, 3.0)
+
+
 @pytest.mark.anyio
 async def test_invalid_coordinates_matrix(google_routes):
     svc = google_routes()

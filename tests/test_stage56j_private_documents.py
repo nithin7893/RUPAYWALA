@@ -20,7 +20,7 @@ def _set_base_env(tmp_path: Path, **overrides):
     env = {
         "ENVIRONMENT": "development",
         "DEBUG": "false",
-        "TESTING": "1",
+        "TESTING": "0",
         "EXPOSE_DOCS": "false",
         "DATABASE_URL": f"sqlite:///{db_path.as_posix()}",
         "JWT_SECRET_KEY": "test-jwt-secret-key-0123456789abcdef0123456789",

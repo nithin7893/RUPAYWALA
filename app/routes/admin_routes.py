@@ -39,18 +39,28 @@ from app.schemas.field_member_schema import (
     FieldMemberApproveRequest,
     MaintenanceTaskResponse,
     ServiceTypeCreate,
+    UserStatusUpdate,
+)
+from app.schemas.plan_schema import (
+    AdminPlanResponse,
+    PlanBenefitInput,
+    PlanBenefitResponse,
+    PlanDeleteResponse,
+    PlanServiceEntitlementInput,
+    PlanServiceEntitlementResponse,
     SubscriptionPlanCreate,
     SubscriptionPlanUpdate,
-    UserStatusUpdate,
 )
 from app.schemas.service_request_schema import ServiceRequestResponse, ServiceTypeResponse
 from app.services import map_service as maps
+from app.services import plan_admin_service
 from app.services.assignment_service import AssignmentService
 from app.services.notification_service import NotificationService
 from app.services.otp_service import OTPService
 from app.services.payment_service import PaymentService
 from app.services.pricing_service import get_pricing_config
 from app.services.request_status_service import RequestStatusService
+from app.services.scheduling_service import SchedulingService
 from app.services.subscription_service import SubscriptionService
 from app.services.visit_service import VisitService
 from app.utils.dependencies import admin_required
@@ -158,6 +168,14 @@ def assign_field_member(
     admin: User = Depends(admin_required),
 ):
     """Allocate a job. Locks the request so it can never get two owners."""
+    request = db.get(ServiceRequest, payload.request_id)
+    if request is None:
+        raise HTTPException(status_code=404, detail="Service request not found")
+    if request.scheduling_status:
+        from app.services.scheduling_service import _parse_status as parse_sched
+        from app.models.service_appointment import SchedulingStatus
+        if parse_sched(request.scheduling_status) not in {SchedulingStatus.confirmed, SchedulingStatus.field_member_assigned}:
+            raise HTTPException(status_code=409, detail="A confirmed appointment is required before assigning a field member")
     assignment = AssignmentService.assign(
         db,
         request_id=payload.request_id,
@@ -235,6 +253,7 @@ def admin_cancel_request(
             db, request, actor_user_id=admin.id, reason=reason or "Cancelled by admin"
         )
 
+    SchedulingService.sync_from_request_status(db, request, admin.id, "admin")
     NotificationService.create(
         db,
         user_id=request.user_id,
@@ -913,100 +932,267 @@ def toggle_service_type(
     return {"message": "Updated", "is_active": row.is_active}
 
 
-@router.get("/plans", response_model=list[dict])
-def list_plans(db: Session = Depends(get_db), _: User = Depends(admin_required)):
-    return (
-        db.query(SubscriptionPlan).order_by(SubscriptionPlan.sort_order, SubscriptionPlan.price).all()
-    )
-
-
-@router.post("/plans", status_code=201)
-def create_plan(
-    payload: SubscriptionPlanCreate,
+# ======================================================================
+# 6. Dynamic subscription plans
+# ======================================================================
+@router.get("/plans", response_model=list[AdminPlanResponse])
+def list_plans(
+    include_archived: bool = True,
     db: Session = Depends(get_db),
     _: User = Depends(admin_required),
 ):
-    values = payload.model_dump()
-    if values["code"] is None:
-        values["code"] = "".join(
-            character.lower() if character.isalnum() else "_"
-            for character in values["plan_name"]
-        ).strip("_")
-    if db.query(SubscriptionPlan).filter(SubscriptionPlan.code == values["code"]).first():
-        raise HTTPException(status_code=409, detail="A plan with that code already exists")
-    plan = SubscriptionPlan(**values)
-    db.add(plan)
+    return plan_admin_service.list_plans(db, include_archived=include_archived)
+
+
+@router.get("/plans/{plan_id}", response_model=AdminPlanResponse)
+def get_plan_detail(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(admin_required),
+):
+    plan = plan_admin_service.get_plan_or_404(db, plan_id)
+    return plan_admin_service.serialize_plan(db, plan, include_history=True)
+
+
+@router.post("/plans", status_code=201, response_model=AdminPlanResponse)
+def create_plan(
+    payload: SubscriptionPlanCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan = plan_admin_service.create_plan(
+        db, payload.model_dump(), actor_id=current_user.id
+    )
     db.commit()
     db.refresh(plan)
-    return {"id": plan.id, "plan_name": plan.plan_name, "price": float(plan.price)}
+    return plan_admin_service.serialize_plan(db, plan, include_history=True)
 
 
-@router.patch("/plans/{plan_id}")
+@router.patch("/plans/{plan_id}", response_model=AdminPlanResponse)
 def update_plan(
     plan_id: int,
     payload: SubscriptionPlanUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(admin_required),
+    current_user: User = Depends(admin_required),
 ):
-    plan = db.get(SubscriptionPlan, plan_id)
-    if plan is None:
-        raise HTTPException(status_code=404, detail="Plan not found")
-    if (
-        db.query(UserSubscription.id)
-        .filter(UserSubscription.plan_id == plan_id)
-        .first()
-        is not None
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This plan is referenced by subscription history and cannot be edited. "
-                "Create a replacement plan instead."
-            ),
-        )
-    values = payload.model_dump(exclude_unset=True, exclude_none=True)
-    code = values.get("code")
-    if code and code != plan.code:
-        duplicate = (
-            db.query(SubscriptionPlan)
-            .filter(SubscriptionPlan.code == code, SubscriptionPlan.id != plan.id)
-            .first()
-        )
-        if duplicate:
-            raise HTTPException(status_code=409, detail="A plan with that code already exists")
-    for key, value in values.items():
-        setattr(plan, key, value)
+    values = payload.model_dump(exclude_unset=True)
+    plan = plan_admin_service.update_plan(
+        db, plan_id, values, actor_id=current_user.id
+    )
     db.commit()
     db.refresh(plan)
-    return plan
+    return plan_admin_service.serialize_plan(db, plan, include_history=True)
 
 
-@router.post("/plans/{plan_id}/deactivate")
+@router.post("/plans/{plan_id}/publish", response_model=AdminPlanResponse)
+def publish_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan = plan_admin_service.publish_plan(db, plan_id, actor_id=current_user.id)
+    db.commit()
+    db.refresh(plan)
+    return plan_admin_service.serialize_plan(db, plan, include_history=True)
+
+
+@router.post("/plans/{plan_id}/deactivate", response_model=AdminPlanResponse)
 def deactivate_plan(
     plan_id: int,
     db: Session = Depends(get_db),
-    _: User = Depends(admin_required),
+    current_user: User = Depends(admin_required),
 ):
-    plan = db.get(SubscriptionPlan, plan_id)
-    if plan is None:
-        raise HTTPException(status_code=404, detail="Plan not found")
-    plan.is_active = False
+    plan = plan_admin_service.set_active(db, plan_id, False, actor_id=current_user.id)
     db.commit()
-    return {"id": plan.id, "is_active": plan.is_active}
+    db.refresh(plan)
+    return plan_admin_service.serialize_plan(db, plan)
 
 
-@router.post("/plans/{plan_id}/activate")
+@router.post("/plans/{plan_id}/activate", response_model=AdminPlanResponse)
 def activate_plan(
     plan_id: int,
     db: Session = Depends(get_db),
-    _: User = Depends(admin_required),
+    current_user: User = Depends(admin_required),
 ):
-    plan = db.get(SubscriptionPlan, plan_id)
-    if plan is None:
-        raise HTTPException(status_code=404, detail="Plan not found")
-    plan.is_active = True
+    plan = plan_admin_service.set_active(db, plan_id, True, actor_id=current_user.id)
     db.commit()
-    return {"id": plan.id, "is_active": plan.is_active}
+    db.refresh(plan)
+    return plan_admin_service.serialize_plan(db, plan)
+
+
+@router.post("/plans/{plan_id}/archive", response_model=AdminPlanResponse)
+def archive_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan = plan_admin_service.set_archived(db, plan_id, True, actor_id=current_user.id)
+    db.commit()
+    db.refresh(plan)
+    return plan_admin_service.serialize_plan(db, plan)
+
+
+@router.post("/plans/{plan_id}/unarchive", response_model=AdminPlanResponse)
+def unarchive_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan = plan_admin_service.set_archived(db, plan_id, False, actor_id=current_user.id)
+    db.commit()
+    db.refresh(plan)
+    return plan_admin_service.serialize_plan(db, plan)
+
+
+@router.delete("/plans/{plan_id}", response_model=PlanDeleteResponse)
+def delete_plan(
+    plan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan_admin_service.delete_plan(db, plan_id, actor_id=current_user.id)
+    db.commit()
+    return PlanDeleteResponse(
+        message="Plan permanently deleted", id=plan_id
+    )
+
+
+# ----------------------------------------------------------------------
+# Structured benefits (operational vs display-only)
+# ----------------------------------------------------------------------
+@router.post(
+    "/plans/{plan_id}/benefits",
+    status_code=201,
+    response_model=PlanBenefitResponse,
+)
+def add_plan_benefit(
+    plan_id: int,
+    payload: PlanBenefitInput,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    benefit = plan_admin_service.upsert_benefit(
+        db, plan_id, payload.model_dump(), actor_id=current_user.id
+    )
+    db.commit()
+    db.refresh(benefit)
+    return plan_admin_service.serialize_benefit(benefit)
+
+
+@router.patch(
+    "/plans/{plan_id}/benefits/{benefit_id}",
+    response_model=PlanBenefitResponse,
+)
+def update_plan_benefit(
+    plan_id: int,
+    benefit_id: int,
+    payload: PlanBenefitInput,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    benefit = plan_admin_service.upsert_benefit(
+        db,
+        plan_id,
+        payload.model_dump(),
+        benefit_id=benefit_id,
+        actor_id=current_user.id,
+    )
+    db.commit()
+    db.refresh(benefit)
+    return plan_admin_service.serialize_benefit(benefit)
+
+
+@router.delete("/plans/{plan_id}/benefits/{benefit_id}", status_code=204)
+def delete_plan_benefit(
+    plan_id: int,
+    benefit_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan_admin_service.remove_benefit(
+        db, plan_id, benefit_id, actor_id=current_user.id
+    )
+    db.commit()
+
+
+# ----------------------------------------------------------------------
+# Service entitlements
+# ----------------------------------------------------------------------
+@router.post(
+    "/plans/{plan_id}/services",
+    status_code=201,
+    response_model=PlanServiceEntitlementResponse,
+)
+def add_plan_service(
+    plan_id: int,
+    payload: PlanServiceEntitlementInput,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    mapping = plan_admin_service.upsert_service_entitlement(
+        db, plan_id, payload.model_dump(), actor_id=current_user.id
+    )
+    db.commit()
+    db.refresh(mapping)
+    return plan_admin_service.serialize_mapping(mapping)
+
+
+@router.patch(
+    "/plans/{plan_id}/services/{mapping_id}",
+    response_model=PlanServiceEntitlementResponse,
+)
+def update_plan_service(
+    plan_id: int,
+    mapping_id: int,
+    payload: PlanServiceEntitlementInput,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    mapping = plan_admin_service.upsert_service_entitlement(
+        db,
+        plan_id,
+        payload.model_dump(),
+        mapping_id=mapping_id,
+        actor_id=current_user.id,
+    )
+    db.commit()
+    db.refresh(mapping)
+    return plan_admin_service.serialize_mapping(mapping)
+
+
+@router.delete("/plans/{plan_id}/services/{mapping_id}", status_code=204)
+def delete_plan_service(
+    plan_id: int,
+    mapping_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    plan_admin_service.remove_service_entitlement(
+        db, plan_id, mapping_id, actor_id=current_user.id
+    )
+    db.commit()
+
+
+@router.put(
+    "/plans/{plan_id}/services",
+    response_model=list[PlanServiceEntitlementResponse],
+)
+def replace_plan_services(
+    plan_id: int,
+    rows: list[PlanServiceEntitlementInput],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_required),
+):
+    mappings = plan_admin_service.replace_service_entitlements(
+        db,
+        plan_id,
+        [row.model_dump() for row in rows],
+        actor_id=current_user.id,
+    )
+    db.commit()
+    for mapping in mappings:
+        db.refresh(mapping)
+    return [plan_admin_service.serialize_mapping(item) for item in mappings]
 
 
 @router.get("/policies")

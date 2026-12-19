@@ -158,6 +158,92 @@ class GoogleMapsService:
             raise MapProviderUnavailable("Google Maps is temporarily unavailable")
         raise MalformedProviderResponseError("Google Maps returned an unexpected status")
 
+    @classmethod
+    def _parse_route_status(
+        cls, status: Any, *, allow_message_only: bool = False
+    ) -> tuple[int | None, str | None, str | None]:
+        """Normalise a Routes API ``status`` field.
+
+        Returns ``(code, status_text, message)``. A ``google.rpc.Status`` object
+        is only an error when its code is non-zero; an empty object, ``code=0``
+        and ``OK`` are success. A status object is never treated as an error
+        merely because it is non-empty. ``allow_message_only`` is for generic
+        error envelopes, which may legitimately carry only a message.
+        """
+        if status is None:
+            return None, None, None
+        if isinstance(status, bool):
+            raise MalformedProviderResponseError("Google Maps returned a malformed route status")
+        if isinstance(status, int):
+            return status, None, None
+        if isinstance(status, str):
+            normalized = status.strip()
+            return None, normalized or None, None
+        if isinstance(status, dict):
+            if not status:
+                return 0, None, None
+            code = status.get("code")
+            raw_message = status.get("message")
+            message = raw_message if isinstance(raw_message, str) else None
+            if isinstance(code, int) and not isinstance(code, bool):
+                return code, None, message
+            nested = status.get("status")
+            if nested is not None:
+                nested_code, nested_status, nested_message = cls._parse_route_status(
+                    nested, allow_message_only=allow_message_only
+                )
+                return nested_code, nested_status, nested_message or message
+            if message is not None and allow_message_only:
+                return None, None, message
+            # A non-empty status object without a usable code/string is malformed.
+            raise MalformedProviderResponseError("Google Maps returned a malformed route status")
+        raise MalformedProviderResponseError("Google Maps returned a malformed route status")
+
+    @staticmethod
+    def _raise_google_rpc_code(
+        code: int, message: str | None, *, context: str = "route"
+    ) -> None:
+        """Map canonical ``google.rpc.Code`` values to provider exceptions."""
+        if code == 0:
+            return
+        text = str(message or "").lower()
+        if code == 5:  # NOT_FOUND
+            if context == "route":
+                raise NoRouteFoundError("No road route could be found between these locations")
+            raise NoRouteFoundError("No matching location was found for that address")
+        if code in (7, 16):  # PERMISSION_DENIED, UNAUTHENTICATED
+            raise InvalidCredentialsError("Google Maps rejected the API credentials")
+        if code == 8:  # RESOURCE_EXHAUSTED
+            if "billing" in text or "quota" in text:
+                raise BillingOrQuotaError("Google Maps billing or quota is unavailable")
+            raise ProviderRateLimitedError("Google Maps rate limit exceeded")
+        if code == 4:  # DEADLINE_EXCEEDED
+            raise ProviderTimeoutError("Google Maps request timed out")
+        if code in (2, 12, 13, 14, 15):  # UNKNOWN, UNIMPLEMENTED, INTERNAL, UNAVAILABLE, DATA_LOSS
+            raise MapProviderUnavailable("Google Maps is temporarily unavailable")
+        # CANCELLED, ALREADY_EXISTS, FAILED_PRECONDITION, ABORTED, OUT_OF_RANGE:
+        # genuine provider errors, but no more specific local mapping.
+        raise MapProviderError("Google Maps could not process the route request")
+
+    @classmethod
+    def _route_element_error(cls, element: dict[str, Any]) -> dict[str, Any] | None:
+        """Return a status-like error payload for an element, or ``None`` if OK."""
+        error = element.get("error")
+        if error is not None:
+            payload = error if isinstance(error, dict) else {"status": error}
+            code, status_text, _ = cls._parse_route_status(payload, allow_message_only=True)
+            if code == 0 or (status_text is not None and status_text.upper() == "OK"):
+                return None
+            return payload
+
+        status = element.get("status")
+        code, status_text, _ = cls._parse_route_status(status)
+        if code == 0 or (status_text is not None and status_text.upper() == "OK"):
+            return None
+        if code is None and status_text is None:
+            return None
+        return {"status": status, "message": element.get("error_message")}
+
     async def _get_json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
         """Perform a GET request with bounded retries for transient failures.
 
@@ -243,12 +329,12 @@ class GoogleMapsService:
     def _raise_routes_http_error(self, response: httpx.Response, payload: Any) -> None:
         """Map Routes API HTTP/error-body responses to typed exceptions."""
         status_code = response.status_code
-        message = None
-        status = None
+        message: str | None = None
+        status: str | None = None
+        code: int | None = None
         err = self._extract_routes_error(payload)
         if isinstance(err, dict):
-            message = err.get("message")
-            status = err.get("status")
+            code, status, message = self._parse_route_status(err, allow_message_only=True)
             details = err.get("details") or []
             # Some errors include google.rpc.ErrorInfo reason in details.
             if isinstance(details, list):
@@ -258,9 +344,21 @@ class GoogleMapsService:
         if isinstance(payload, dict):
             # Fallback for non-standard bodies.
             message = message or payload.get("error_message")
-            status = status or payload.get("status")
+            if status is None:
+                raw_status = payload.get("status")
+                if isinstance(raw_status, str):
+                    status = raw_status
+                elif isinstance(raw_status, dict):
+                    code, status, status_message = self._parse_route_status(raw_status)
+                    message = message or status_message
+            if code is None:
+                raw_code = payload.get("code")
+                if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                    code = raw_code
 
-        # Prefer API status mapping when present.
+        # Prefer canonical RPC code, then legacy/string status mapping.
+        if code is not None:
+            self._raise_google_rpc_code(code, message, context="route")
         if status:
             self._raise_google_api_status(status, message, context="route")
 
@@ -1055,6 +1153,32 @@ class GoogleMapsService:
         self._geocode_cache.set(cache_key, details)
         return details
 
+    async def reverse_geocode(self, lat: float, lng: float) -> PlaceDetails:
+        """Reverse geocode coordinates using Google Geocoding API."""
+        self._require_config()
+        validate_coordinates(lat, lng, "location")
+        lat_f = round(float(lat), 7)
+        lng_f = round(float(lng), 7)
+        cache_key = f"rg:{self._norm_coord(lat_f)}:{self._norm_coord(lng_f)}"
+        cached = self._geocode_cache.get(cache_key)
+        if isinstance(cached, PlaceDetails):
+            return cached
+        if cached is not None:
+            self._geocode_cache._data.pop(cache_key, None)
+            self._geocode_cache._stamps.pop(cache_key, None)
+
+        payload = await self._get_json(
+            _GEOCODE_ENDPOINT,
+            {"latlng": f"{lat_f},{lng_f}", "key": GOOGLE_MAPS_API_KEY},
+        )
+        results = payload.get("results")
+        if not isinstance(results, list) or not results:
+            raise NoRouteFoundError("No address was found for the selected location")
+        # Pick the most specific result (first is usually best).
+        details = self._normalize_geocode_result(results[0], fallback_address=f"{lat_f}, {lng_f}")
+        self._geocode_cache.set(cache_key, details)
+        return details
+
     async def calculate_distance(
         self, origin_lat: float, origin_lng: float, dest_lat: float, dest_lng: float
     ) -> DistanceResult:
@@ -1196,37 +1320,39 @@ class GoogleMapsService:
                 di = element.get("destinationIndex", 0)
                 if di not in (0, None):
                     continue
-                element_error = element.get("error")
-                status = element.get("status")
+                element_error = self._route_element_error(element)
                 if isinstance(oi, int):
+                    if oi in by_origin:
+                        raise MalformedProviderResponseError(
+                            "Google Maps returned a duplicate route matrix element"
+                        )
                     by_origin[oi] = element
-                elif isinstance(element_error, dict) or status:
+                elif element_error is not None:
                     # Request-level error element (no origin mapping) - surface it.
-                    request_error = element
+                    request_error = element_error
+
+            if request_error is not None:
+                self._raise_routes_http_error(
+                    type("_R", (), {"status_code": 400})(),  # type: ignore[arg-type]
+                    {"error": request_error},
+                )
 
             for local_i, global_i in enumerate(chunk_indices):
                 element = by_origin.get(local_i)
                 if element is None:
-                    if request_error is not None:
-                        err = request_error.get("error") or request_error.get("status") or {}
-                        self._raise_routes_http_error(
-                            type("_R", (), {"status_code": 400})(),  # type: ignore[arg-type]
-                            {"error": err if isinstance(err, dict) else {"status": err}},
-                        )
                     raise MalformedProviderResponseError(
                         "Google Maps returned an incomplete route matrix response"
                     )
 
                 condition = element.get("condition")
-                status = element.get("status")
-                element_error = element.get("error")
                 # Element-level error/status handling (do not invent or misassign).
-                if isinstance(element_error, dict) or status:
-                    err = element_error if isinstance(element_error, dict) else status
+                # A status object with code 0 / OK is success, not an error.
+                error_payload = self._route_element_error(element)
+                if error_payload is not None:
                     self._raise_routes_http_error(
                         # synthesize 400 to route through status mapping
                         type("_R", (), {"status_code": 400})(),  # type: ignore[arg-type]
-                        {"error": err if isinstance(err, dict) else {"status": err, "message": element.get("error_message")}},
+                        {"error": error_payload},
                     )
                 if condition and condition != "ROUTE_EXISTS":
                     raise NoRouteFoundError(

@@ -28,11 +28,14 @@ from app.config import (
     CORS_ALLOWED_ORIGINS,
     CORS_ALLOWED_ORIGIN_REGEX,
     DEBUG,
+    DEV_EXTRA_TRUSTED_HOSTS,
     EXPOSE_DOCS,
     GOOGLE_CLIENT_ID,
     HSTS_ENABLED,
     HSTS_MAX_AGE_SECONDS,
     HTTPS_REDIRECT_ENABLED,
+    ENVIRONMENT,
+    IS_DEVELOPMENT,
     IS_PRODUCTION,
     TESTING,
     TRUSTED_HOSTS,
@@ -58,6 +61,7 @@ from app.models import (  # noqa: F401
     policy,
     policy_member,
     request_assignment,
+    service_appointment,
     service_quote,
     service_request,
     service_type,
@@ -74,12 +78,14 @@ from app.routes.admin_routes import router as admin_router
 from app.routes.auth_routes import router as auth_router
 from app.routes.document_routes import router as document_router
 from app.routes.field_member_routes import router as field_member_router
+from app.routes.finance_routes import router as finance_router
 from app.routes.notification_routes import router as notification_router
 from app.routes.payment_routes import admin_router as payment_admin_router
 from app.routes.payment_routes import router as payment_router
 from app.routes.policy_routes import router as policy_router
 from app.routes.profile_routes import router as profile_router
 from app.routes.service_routes import router as service_router
+from app.routes.scheduling_routes import router as scheduling_router
 from app.routes.subscription_routes import router as subscription_router
 
 logging.basicConfig(
@@ -97,9 +103,17 @@ app = FastAPI(
     openapi_url="/openapi.json" if EXPOSE_DOCS else None,
 )
 
-# Host allowlist. In development without explicit hosts, allow local hosts only.
-_trusted_hosts = TRUSTED_HOSTS or (
-    ["localhost", "127.0.0.1", "testserver"] if not IS_PRODUCTION else []
+# Host allowlist. In development without explicit hosts, allow only the local
+# loopback/test hosts plus the development-only extra hosts (the LAN address).
+# Production always uses the explicit TRUSTED_HOSTS list.
+_trusted_hosts = (
+    TRUSTED_HOSTS
+    if TRUSTED_HOSTS
+    else (
+        ["localhost", "127.0.0.1", "testserver"] + DEV_EXTRA_TRUSTED_HOSTS
+        if ENVIRONMENT == "development"
+        else []
+    )
 )
 if _trusted_hosts:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=_trusted_hosts)
@@ -337,10 +351,29 @@ def on_startup() -> None:
         logger.info("Test mode: startup schema creation and seeding skipped")
         return
 
-    # Alembic owns the schema in production; create_all keeps a fresh dev
-    # database usable without a migration step.
-    if DEBUG:
-        Base.metadata.create_all(bind=engine)
+    # Schema and reference-data initialisation is an explicit development
+    # convenience only. Staging and production are owned by Alembic and must
+    # never be mutated by application startup. DEBUG is not an environment
+    # classifier and is deliberately not consulted here.
+    if not IS_DEVELOPMENT:
+        logger.info(
+            "%s mode: startup schema creation and seeding skipped", ENVIRONMENT
+        )
+        return
+
+    # create_all keeps a fresh development database usable without a migration
+    # step. It must never run against the protected production database, even
+    # if the development environment is misconfigured.
+    from sqlalchemy.engine import make_url
+
+    from app.config import DATABASE_URL
+
+    if make_url(DATABASE_URL).database == "rupaywala_ori":
+        raise RuntimeError(
+            "Refusing to create schema in the protected database "
+            "'rupaywala_ori'. Point DATABASE_URL at a disposable database."
+        )
+    Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         seed_reference_data(db)
@@ -360,9 +393,11 @@ app.include_router(profile_router)
 app.include_router(policy_router)
 app.include_router(subscription_router)
 app.include_router(service_router)
+app.include_router(scheduling_router)
 app.include_router(payment_router)
 app.include_router(admin_router)
 app.include_router(payment_admin_router)
+app.include_router(finance_router)
 app.include_router(field_member_router)
 app.include_router(notification_router)
 app.include_router(document_router)

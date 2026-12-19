@@ -85,6 +85,20 @@ class ServiceRequest(Base):
     customer_address = Column(Text, nullable=True)
     customer_place_id = Column(String(120), nullable=True)
 
+    # ---------------- service location snapshot ----------------
+    # These fields preserve the exact location selected at booking time.
+    # Legacy requests may have only the customer_* fields above.
+    service_address_line = Column(String(255), nullable=True)
+    service_area = Column(String(200), nullable=True)
+    service_city = Column(String(100), nullable=True)
+    service_state = Column(String(100), nullable=True)
+    service_postal_code = Column(String(20), nullable=True)
+    service_formatted_address = Column(Text, nullable=True)
+    service_latitude = Column(Numeric(10, 7), nullable=True)
+    service_longitude = Column(Numeric(10, 7), nullable=True)
+    service_place_id = Column(String(200), nullable=True)
+    service_location_type = Column(String(30), nullable=True)
+
     # ---------------- branch selection ----------------
     branch_id = Column(Integer, ForeignKey("branches.id"), nullable=True, index=True)
 
@@ -147,6 +161,25 @@ class ServiceRequest(Base):
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     cancelled_at = Column(DateTime, nullable=True)
+
+    # ---------------- appointment scheduling ----------------
+    # Scheduling state is separate from the service fulfilment status.
+    # Null scheduling_status means legacy/request without scheduling data.
+    scheduling_status = Column(String(60), nullable=True, index=True)
+    preferred_slot_start = Column(DateTime, nullable=True)
+    preferred_slot_end = Column(DateTime, nullable=True)
+    alternate_slot_start = Column(DateTime, nullable=True)
+    alternate_slot_end = Column(DateTime, nullable=True)
+    proposed_slot_start = Column(DateTime, nullable=True)
+    proposed_slot_end = Column(DateTime, nullable=True)
+    confirmed_slot_start = Column(DateTime, nullable=True)
+    confirmed_slot_end = Column(DateTime, nullable=True)
+    scheduling_instructions = Column(Text, nullable=True)
+    slot_rejection_reason = Column(Text, nullable=True)
+    slot_reschedule_reason = Column(Text, nullable=True)
+    slot_reviewed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    slot_reviewed_at = Column(DateTime, nullable=True)
+    slot_confirmed_at = Column(DateTime, nullable=True)
 
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())

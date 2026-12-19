@@ -165,16 +165,29 @@ def make_policy(db, user: User, **overrides) -> Policy:
 
 
 def make_plan(db, **overrides) -> SubscriptionPlan:
+    max_family_members = overrides.pop("max_family_members", 10)
+    plan_type = overrides.pop(
+        "plan_type",
+        "family" if (max_family_members or 0) > 1 else "individual",
+    )
+    validity_days = overrides.pop("validity_days", 365)
     plan = SubscriptionPlan(
         plan_name=overrides.pop("plan_name", f"Plan {_tail()[:5]}"),
         plan_description=overrides.pop("plan_description", "Test plan"),
         features=overrides.pop("features", []),
         price=overrides.pop("price", 999.0),
+        currency=overrides.pop("currency", "INR"),
         visits_included=overrides.pop("visits_included", 4),
-        validity_days=overrides.pop("validity_days", 365),
+        validity_value=overrides.pop("validity_value", validity_days),
+        validity_unit=overrides.pop("validity_unit", "days"),
+        validity_days=validity_days,
         max_policies=overrides.pop("max_policies", 5),
-        max_family_members=overrides.pop("max_family_members", 10),
+        max_family_members=max_family_members,
+        plan_type=plan_type,
+        family_visit_mode=overrides.pop("family_visit_mode", "shared"),
+        family_benefit_mode=overrides.pop("family_benefit_mode", "shared"),
         is_active=overrides.pop("is_active", True),
+        is_published=overrides.pop("is_published", True),
         created_at=datetime.utcnow(),
     )
     db.add(plan)

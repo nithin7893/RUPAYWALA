@@ -101,6 +101,16 @@ class ServiceQuote(Base):
     customer_address = Column(Text, nullable=True)
     customer_place_id = Column(String(120), nullable=True)
 
+    # Structured service location snapshot (non-signed metadata; core lat/lng/
+    # address/place_id remain part of the signed pricing payload).
+    service_address_line = Column(String(255), nullable=True)
+    service_area = Column(String(200), nullable=True)
+    service_city = Column(String(100), nullable=True)
+    service_state = Column(String(100), nullable=True)
+    service_postal_code = Column(String(20), nullable=True)
+    service_formatted_address = Column(Text, nullable=True)
+    service_location_type = Column(String(30), nullable=True)
+
     # ---------------- route snapshot ----------------
     distance_km = Column(Numeric(10, 2), nullable=True)
     duration_minutes = Column(Numeric(10, 1), nullable=True)

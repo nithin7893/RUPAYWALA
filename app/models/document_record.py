@@ -46,7 +46,14 @@ class DocumentRecord(Base):
     file_size = Column(BigInteger, nullable=False)
     checksum_sha256 = Column(String(64), nullable=False)
     scan_status = Column(
-        Enum(DocumentScanStatus, name="document_scan_status"),
+        Enum(
+            DocumentScanStatus,
+            name="document_scan_status",
+            # Persist the uppercase enum values (PENDING, CLEAN, INFECTED, FAILED)
+            # to match the labels created by migration 0008. Without this,
+            # SQLAlchemy binds the lowercase member names instead.
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+        ),
         nullable=False,
         default=DocumentScanStatus.pending,
     )

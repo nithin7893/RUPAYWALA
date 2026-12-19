@@ -35,6 +35,16 @@ class CustomerProfile(Base):
     state = Column(String(100), nullable=True)
     pincode = Column(String(10), nullable=True)
 
+    # ---- structured home address (service location) ----
+    house_number = Column(String(60), nullable=True)
+    street_name = Column(String(200), nullable=True)
+    area_locality = Column(String(200), nullable=True)
+    address_instructions = Column(Text, nullable=True)
+    formatted_address = Column(Text, nullable=True)
+    home_place_id = Column(String(200), nullable=True)
+    home_latitude = Column(String(20), nullable=True)
+    home_longitude = Column(String(20), nullable=True)
+
     # ---- policy information surfaced on the profile screen ----
     policy_number = Column(String(100), nullable=True, index=True)
     insurance_provider = Column(String(150), nullable=True)
@@ -43,6 +53,7 @@ class CustomerProfile(Base):
     policy_valid_from = Column(Date, nullable=True)
     policy_valid_till = Column(Date, nullable=True)
 
+    # Legacy coordinate fields kept for backward compatibility.
     default_address_latitude = Column(String(20), nullable=True)
     default_address_longitude = Column(String(20), nullable=True)
 

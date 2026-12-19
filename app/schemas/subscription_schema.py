@@ -21,8 +21,10 @@ class PlanResponse(BaseModel):
     plan_description: Optional[str] = None
     features: list[str] = Field(default_factory=list)
     price: float
+    currency: str = "INR"
     visits_included: int
     additional_visits: Optional[int] = None
+    unlimited_visits: bool = False
     included_visit_distance_km: Optional[float] = None
     document_verification: bool = False
     online_submission: bool = False
@@ -34,8 +36,17 @@ class PlanResponse(BaseModel):
     max_family_members: Optional[int] = None
     max_adult_members: Optional[int] = None
     max_child_members: Optional[int] = None
+    plan_type: str = "individual"
+    family_visit_mode: str = "shared"
+    family_benefit_mode: str = "shared"
+    validity_value: int = 365
+    validity_unit: str = "days"
     validity_days: int
     is_active: bool = True
+    is_published: bool = False
+    recommended: bool = False
+    sort_order: int = 0
+    current_version_id: Optional[int] = None
 
     @field_validator("features", mode="before")
     @classmethod
@@ -59,13 +70,16 @@ class PlanResponse(BaseModel):
 class SubscriptionResponse(BaseModel):
     id: int
     plan_id: int
+    plan_version_id: Optional[int] = None
     plan_name: Optional[str] = None
     price: Optional[float] = None
+    currency: str = "INR"
     entitlements: dict = Field(default_factory=dict)
     status: str
     total_visits: int
     used_visits: int
-    remaining_visits: int
+    remaining_visits: Optional[int] = None
+    unlimited_visits: bool = False
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     days_remaining: Optional[int] = None
@@ -84,7 +98,8 @@ class VisitBalanceResponse(BaseModel):
     plan_name: Optional[str] = None
     total_visits: int = 0
     used_visits: int = 0
-    remaining_visits: int = 0
+    remaining_visits: Optional[int] = None
+    unlimited_visits: bool = False
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     status: str = "none"
@@ -122,6 +137,8 @@ class FamilyMemberResponse(BaseModel):
     relationship: str
     member_type: str
     date_of_birth: Optional[date] = None
+    is_active: bool = True
+    removed_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True

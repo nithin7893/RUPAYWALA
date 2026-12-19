@@ -9,9 +9,39 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import create_engine, pool
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from app.config import DATABASE_URL
 from app.database import Base
+
+#: Databases that must never receive a migration run from this project.
+PROTECTED_DATABASES = frozenset({"rupaywala_ori"})
+
+
+def _assert_not_protected_database() -> None:
+    """Hard stop: never run Alembic against the protected production database.
+
+    ``alembic history`` and ``alembic heads`` do not execute this module, so
+    offline graph inspection still works. Any command that loads the Alembic
+    environment (anything that would connect or emit schema SQL) is refused
+    when ``DATABASE_URL`` names a protected database. There is deliberately no
+    command-line bypass: point ``DATABASE_URL`` at a disposable database.
+    """
+    try:
+        database = make_url(DATABASE_URL).database
+    except ArgumentError as exc:  # pragma: no cover - malformed URL
+        raise RuntimeError(
+            "Cannot determine the database name from DATABASE_URL; refusing to "
+            "run Alembic until the URL configuration is fixed."
+        ) from exc
+
+    if database in PROTECTED_DATABASES:
+        raise RuntimeError(
+            f"Refusing to run Alembic against the protected database "
+            f"{database!r}. Create a disposable database and point "
+            "DATABASE_URL at it first."
+        )
 
 # Importing the models registers every table on Base.metadata.
 import app.models.branch  # noqa: F401
@@ -61,6 +91,7 @@ def _configure(connection) -> None:
 
 def run_migrations_offline() -> None:
     """Emit SQL to stdout instead of running it (alembic upgrade head --sql)."""
+    _assert_not_protected_database()
     context.configure(
         url=DATABASE_URL,
         target_metadata=target_metadata,
@@ -76,6 +107,7 @@ def run_migrations_online() -> None:
     # The URL is taken straight from app.config. It is deliberately NOT written
     # into alembic.ini: a password containing '%' would break configparser's
     # interpolation, and the connection is configured in exactly one place.
+    _assert_not_protected_database()
     connectable = create_engine(DATABASE_URL, poolclass=pool.NullPool)
     with connectable.connect() as connection:
         _configure(connection)

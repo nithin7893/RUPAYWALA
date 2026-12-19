@@ -18,6 +18,7 @@ from datetime import date, datetime
 
 from fastapi import HTTPException
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.service_request import ServiceRequest
@@ -59,7 +60,9 @@ class VisitService:
             .order_by(UserSubscription.end_date.desc().nullslast(), UserSubscription.id.desc())
         )
         if for_update:
-            query = query.with_for_update()
+            # Refresh any cached state so a count-and-check done while holding
+            # the lock sees other transactions' committed writes.
+            query = query.populate_existing().with_for_update()
 
         subscription = query.first()
         if subscription is None:
@@ -90,6 +93,7 @@ class VisitService:
                 "total_visits": 0,
                 "used_visits": 0,
                 "remaining_visits": 0,
+                "unlimited_visits": False,
                 "start_date": None,
                 "end_date": None,
                 "status": "none",
@@ -100,6 +104,7 @@ class VisitService:
             "total_visits": subscription.total_visits or 0,
             "used_visits": subscription.used_visits or 0,
             "remaining_visits": subscription.remaining_visits,
+            "unlimited_visits": bool(subscription.unlimited_visits),
             "start_date": subscription.start_date,
             "end_date": subscription.end_date,
             "status": subscription.status.value,
@@ -110,7 +115,7 @@ class VisitService:
         subscription = VisitService.get_active_subscription(db, user_id)
         if subscription is None:
             return False, "You need an active subscription to request a service.", None
-        if subscription.remaining_visits <= 0:
+        if not subscription.has_visit_available():
             return (
                 False,
                 "You have used all visits included in your plan. Please renew to continue.",
@@ -177,6 +182,7 @@ class VisitService:
         subscription = (
             db.query(UserSubscription)
             .filter(UserSubscription.id == subscription_id)
+            .populate_existing()
             .with_for_update()
             .first()
             if subscription_id
@@ -188,30 +194,75 @@ class VisitService:
                 detail="This service is not linked to a subscription and cannot be completed",
             )
 
+        # Re-check the ledger now that we hold the subscription lock: another
+        # completion may have committed while we waited for it.
+        existing = (
+            db.query(VisitLedgerEntry)
+            .filter(
+                VisitLedgerEntry.service_request_id == service_request.id,
+                VisitLedgerEntry.entry_type == VisitEntryType.consumed,
+            )
+            .first()
+        )
+        if existing is not None:
+            service_request.visit_consumed = True
+            db.flush()
+            logger.info(
+                "Request %s was completed concurrently - skipping duplicate deduction",
+                service_request.id,
+            )
+            return False
+
         if subscription.status != SubscriptionStatus.active:
             raise HTTPException(
                 status_code=409,
                 detail="The subscription for this service is not active",
             )
-        if subscription.remaining_visits <= 0:
+        if not subscription.has_visit_available():
             raise HTTPException(
                 status_code=409,
                 detail="No visits remaining on this subscription",
             )
 
-        subscription.used_visits = (subscription.used_visits or 0) + 1
-        db.add(
-            VisitLedgerEntry(
-                subscription_id=subscription.id,
-                user_id=subscription.user_id,
-                entry_type=VisitEntryType.consumed,
-                quantity=-1,
-                service_request_id=service_request.id,
-                note=f"Service request #{service_request.id} completed",
+        try:
+            # The savepoint keeps a lost race from poisoning the outer
+            # transaction. The unique ledger constraint is the final guard.
+            with db.begin_nested():
+                subscription.used_visits = (subscription.used_visits or 0) + 1
+                db.add(
+                    VisitLedgerEntry(
+                        subscription_id=subscription.id,
+                        user_id=subscription.user_id,
+                        entry_type=VisitEntryType.consumed,
+                        quantity=-1,
+                        service_request_id=service_request.id,
+                        note=f"Service request #{service_request.id} completed",
+                    )
+                )
+                service_request.visit_consumed = True
+                db.flush()
+        except IntegrityError:
+            # A concurrent transaction inserted the same ledger row first. That
+            # is an idempotent duplicate, not an error: keep the single credit
+            # deduction and report a no-op.
+            db.refresh(subscription)
+            existing = (
+                db.query(VisitLedgerEntry)
+                .filter(
+                    VisitLedgerEntry.service_request_id == service_request.id,
+                    VisitLedgerEntry.entry_type == VisitEntryType.consumed,
+                )
+                .first()
             )
-        )
-        service_request.visit_consumed = True
-        db.flush()
+            if existing is None:
+                raise
+            service_request.visit_consumed = True
+            db.flush()
+            logger.info(
+                "Request %s ledger insert lost a race - duplicate completion absorbed",
+                service_request.id,
+            )
+            return False
 
         logger.info(
             "Visit consumed for request %s: subscription %s now %s/%s used",

@@ -19,7 +19,7 @@ def _set_base_env(tmp_path: Path, **overrides):
     env = {
         "ENVIRONMENT": "development",
         "DEBUG": "false",
-        "TESTING": "1",
+        "TESTING": "0",
         "EXPOSE_DOCS": "true",
         "DATABASE_URL": f"sqlite:///{db_path.as_posix()}",
         "JWT_SECRET_KEY": "test-jwt-secret-key-0123456789abcdef0123456789",
@@ -30,6 +30,10 @@ def _set_base_env(tmp_path: Path, **overrides):
         "HTTPS_REDIRECT_ENABLED": "false",
         "HSTS_ENABLED": "false",
         "UPLOAD_DIR": str(upload_dir),
+        "STORAGE_PROVIDER": "s3",
+        "STORAGE_BUCKET": "test-document-bucket",
+        "MALWARE_SCAN_ENABLED": "true",
+        "MALWARE_SCAN_PROVIDER": "clamav",
     }
     env.update(overrides)
     for k, v in env.items():
@@ -227,6 +231,7 @@ def test_production_docs_disabled(tmp_path):
         TRUSTED_HOSTS="api.example.com,testserver",
         HTTPS_REDIRECT_ENABLED="false",
         HSTS_ENABLED="false",
+        CLAMAV_HOST="clamav.internal",
     )
     main.Base.metadata.create_all(bind=main.engine)
     with TestClient(main.app) as client:
@@ -271,6 +276,7 @@ def test_unsafe_wildcard_cors_rejected(tmp_path):
             TRUSTED_HOSTS="api.example.com",
             HTTPS_REDIRECT_ENABLED="false",
             HSTS_ENABLED="false",
+            CLAMAV_HOST="clamav.internal",
         )
 
 
@@ -316,6 +322,7 @@ def test_unsafe_production_config_rejected(tmp_path):
             TRUSTED_HOSTS="",
             HTTPS_REDIRECT_ENABLED="false",
             HSTS_ENABLED="false",
+            CLAMAV_HOST="clamav.internal",
         )
     msg = str(exc.value)
     assert "CORS_ALLOWED_ORIGINS" in msg
@@ -338,5 +345,6 @@ def test_secret_values_not_in_validation_errors(tmp_path):
             TRUSTED_HOSTS="api.example.com",
             HTTPS_REDIRECT_ENABLED="false",
             HSTS_ENABLED="false",
+            CLAMAV_HOST="clamav.internal",
         )
     assert secret not in str(exc.value)

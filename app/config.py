@@ -51,30 +51,54 @@ def _get_bool(key: str, default: bool) -> bool:
 
 
 # ------------------------------------------------------------------
-# Database
+# Environment and database
 # ------------------------------------------------------------------
-DATABASE_URL = _get("DATABASE_URL", required=True)
+ENVIRONMENT_RAW = _get("ENVIRONMENT", None)
+if ENVIRONMENT_RAW is None or not ENVIRONMENT_RAW.strip():
+    raise RuntimeError(
+        "Missing required environment variable: ENVIRONMENT. "
+        "Configure ENVIRONMENT as development, staging, production, or test."
+    )
+ENVIRONMENT = ENVIRONMENT_RAW.strip().lower()
+if ENVIRONMENT not in {"development", "staging", "production", "test"}:
+    raise RuntimeError(
+        "ENVIRONMENT must be one of: development, staging, production, test"
+    )
+IS_DEVELOPMENT = ENVIRONMENT == "development"
+IS_STAGING = ENVIRONMENT == "staging"
+IS_PRODUCTION = ENVIRONMENT == "production"
+IS_TEST = ENVIRONMENT == "test"
+IS_HARDENED_ENVIRONMENT = IS_STAGING or IS_PRODUCTION
 
 # Test-only switch. When enabled, the application startup hook performs no
-# schema creation and no reference-data seeding: the test suite owns both
-# steps. It has no effect unless explicitly set, so development and production
-# startup behaviour is unchanged. Never enable this in production.
+# schema creation or reference-data seeding.
 TESTING = _get_bool("TESTING", False)
-# Explicit environment name. Production must set ENVIRONMENT=production and
-# provide all required production configuration. Development defaults are only
-# for local use.
-ENVIRONMENT = (_get("ENVIRONMENT", "development") or "development").strip().lower()
-if ENVIRONMENT not in {"development", "production", "staging", "test"}:
+
+# Test mode must never be inferred and must never leak into a hardened
+# environment. Enforce both directions before any other configuration or
+# startup side effect can occur.
+if IS_TEST and not TESTING:
     raise RuntimeError(
-        "ENVIRONMENT must be one of: development, production, staging, test"
+        "ENVIRONMENT=test requires TESTING=true; test mode must be explicit"
     )
-IS_PRODUCTION = ENVIRONMENT == "production"
+if TESTING and not IS_TEST:
+    raise RuntimeError(
+        "TESTING=true is only permitted when ENVIRONMENT=test; refusing to "
+        f"enable test mode in {ENVIRONMENT}"
+    )
+
+DATABASE_URL = _get("DATABASE_URL", required=True)
 
 # ------------------------------------------------------------------
 # JWT
 # ------------------------------------------------------------------
 JWT_SECRET_KEY = _get("JWT_SECRET_KEY", required=True)
-JWT_ALGORITHM = _get("JWT_ALGORITHM", "HS256")
+SUPPORTED_JWT_ALGORITHMS = frozenset({"HS256"})
+JWT_ALGORITHM = (_get("JWT_ALGORITHM", "HS256") or "HS256").strip().upper()
+if JWT_ALGORITHM not in SUPPORTED_JWT_ALGORITHMS:
+    raise RuntimeError(
+        "JWT_ALGORITHM must be HS256; none and unsupported algorithms are rejected"
+    )
 ACCESS_TOKEN_EXPIRE_MINUTES = _get_int("ACCESS_TOKEN_EXPIRE_MINUTES", 60 * 12)
 
 # ------------------------------------------------------------------
@@ -132,6 +156,11 @@ OTP_LENGTH = _get_int("OTP_LENGTH", 6)
 # This is ONLY for local development. Never enable in production.
 OTP_DEBUG_LOG = _get_bool("OTP_DEBUG_LOG", False)
 
+# Hard cap on the number of per-client buckets held by the in-process limiter.
+# This bounds memory if clients rotate source addresses. It does not make the
+# limiter distributed; see app/utils/rate_limit.py.
+RATE_LIMIT_MAX_BUCKETS = _get_int("RATE_LIMIT_MAX_BUCKETS", 10000)
+
 # ------------------------------------------------------------------
 # Email (SMTP)
 # ------------------------------------------------------------------
@@ -159,6 +188,15 @@ FAST2SMS_SENDER_ID = _get("FAST2SMS_SENDER_ID", "")
 GOOGLE_CLIENT_ID = _get("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = _get("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_REDIRECT_URI = _get("GOOGLE_REDIRECT_URI", "")
+
+# Google ID-token JWKS cache (process-local, not distributed).
+#   GOOGLE_JWKS_CACHE_TTL          - how long a validated key set is trusted
+#   GOOGLE_JWKS_REFRESH_COOLDOWN   - minimum gap between refreshes triggered by
+#                                    an unknown key id, and failure backoff
+#   GOOGLE_JWKS_TIMEOUT            - bounded connect/read/write/pool timeout
+GOOGLE_JWKS_CACHE_TTL = _get_int("GOOGLE_JWKS_CACHE_TTL", 3600)
+GOOGLE_JWKS_REFRESH_COOLDOWN = _get_int("GOOGLE_JWKS_REFRESH_COOLDOWN", 45)
+GOOGLE_JWKS_TIMEOUT = _get_float("GOOGLE_JWKS_TIMEOUT", 10.0)
 
 # ------------------------------------------------------------------
 # Payments (UPI)
@@ -212,8 +250,9 @@ DISTANCE_ROUND_TRIP_FACTOR = _get_float("DISTANCE_ROUND_TRIP_FACTOR", 2.0)
 # ------------------------------------------------------------------
 # API documentation exposure
 # ------------------------------------------------------------------
-# Explicit configuration only. Production defaults to disabled.
-EXPOSE_DOCS = _get_bool("EXPOSE_DOCS", not IS_PRODUCTION)
+# Development preserves the existing docs default. Every other environment,
+# including test, defaults to docs disabled.
+EXPOSE_DOCS = _get_bool("EXPOSE_DOCS", IS_DEVELOPMENT)
 
 # ------------------------------------------------------------------
 # CORS - comma separated list of allowed origins.
@@ -225,9 +264,7 @@ if _cors_raw:
     ]
 else:
     CORS_ALLOWED_ORIGINS = (
-        []
-        if IS_PRODUCTION
-        else [
+        [
             "http://localhost:3000",
             "http://127.0.0.1:3000",
             "http://localhost:5173",
@@ -235,6 +272,8 @@ else:
             "http://localhost:8080",
             "http://127.0.0.1:8080",
         ]
+        if IS_DEVELOPMENT
+        else []
     )
 
 _cors_has_wildcard = "*" in CORS_ALLOWED_ORIGINS
@@ -246,31 +285,57 @@ if _cors_has_wildcard and len(CORS_ALLOWED_ORIGINS) > 1:
 _DEV_CORS_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 _cors_origin_regex_raw = (_get("CORS_ALLOWED_ORIGIN_REGEX", "") or "").strip()
 if _cors_origin_regex_raw:
-    CORS_ALLOWED_ORIGIN_REGEX: str | None = _cors_origin_regex_raw
+    CORS_ALLOWED_ORIGIN_REGEX: str | None = (
+        _cors_origin_regex_raw if IS_DEVELOPMENT else None
+    )
 else:
-    CORS_ALLOWED_ORIGIN_REGEX = None if IS_PRODUCTION else _DEV_CORS_ORIGIN_REGEX
+    CORS_ALLOWED_ORIGIN_REGEX = _DEV_CORS_ORIGIN_REGEX if IS_DEVELOPMENT else None
 
-# Never allow credentials with wildcard origins. Regex is only used for
-# narrowly-scoped dev localhost origins; credentials remain enabled.
-ALLOW_CREDENTIALS = not _cors_has_wildcard
-if _cors_has_wildcard and ALLOW_CREDENTIALS:
+if IS_HARDENED_ENVIRONMENT and _cors_origin_regex_raw:
+    raise RuntimeError(
+        "CORS_ALLOWED_ORIGIN_REGEX is not allowed in staging or production"
+    )
+
+# Credentials remain enabled for explicit origin allowlists. Wildcards are
+# rejected unconditionally instead of relying on Starlette/CORS middleware rules.
+ALLOW_CREDENTIALS = True
+if _cors_has_wildcard:
     raise RuntimeError("Wildcard CORS cannot be used when credentials are enabled")
 
 # ------------------------------------------------------------------
 # Host / HTTPS / proxy security
 # ------------------------------------------------------------------
+def _parse_host_list(raw: str | None) -> List[str]:
+    """Parse a comma-separated host list without inventing entries."""
+    return [h.strip() for h in (raw or "").split(",") if h.strip()]
+
+
 _trusted_hosts_raw = (_get("TRUSTED_HOSTS", "") or "").strip()
-TRUSTED_HOSTS: List[str] = [
-    h.strip() for h in _trusted_hosts_raw.split(",") if h.strip()
-]
+TRUSTED_HOSTS: List[str] = _parse_host_list(_trusted_hosts_raw)
+
+# Development-only extra hosts. When TRUSTED_HOSTS is unset, app.main merges
+# these with the built-in localhost fallback. They are never used in production.
+# The default is the explicit local LAN host supplied for this development
+# machine; override it for another network or set it empty to disable it.
+_dev_extra_hosts_raw = (
+    _get("DEV_EXTRA_TRUSTED_HOSTS", "192.168.0.4") or ""
+).strip()
+DEV_EXTRA_TRUSTED_HOSTS: List[str] = _parse_host_list(_dev_extra_hosts_raw)
+if any(h == "*" for h in DEV_EXTRA_TRUSTED_HOSTS):
+    raise RuntimeError("DEV_EXTRA_TRUSTED_HOSTS cannot contain '*'")
+if IS_HARDENED_ENVIRONMENT:
+    DEV_EXTRA_TRUSTED_HOSTS = []
+
 TRUST_PROXY_HEADERS = _get_bool("TRUST_PROXY_HEADERS", False)
 TRUSTED_PROXY_IPS: List[str] = [
     h.strip()
     for h in (_get("TRUSTED_PROXY_IPS", "127.0.0.1") or "").split(",")
     if h.strip()
 ]
-HTTPS_REDIRECT_ENABLED = _get_bool("HTTPS_REDIRECT_ENABLED", IS_PRODUCTION)
-HSTS_ENABLED = _get_bool("HSTS_ENABLED", IS_PRODUCTION)
+HTTPS_REDIRECT_ENABLED = _get_bool(
+    "HTTPS_REDIRECT_ENABLED", IS_HARDENED_ENVIRONMENT
+)
+HSTS_ENABLED = _get_bool("HSTS_ENABLED", IS_HARDENED_ENVIRONMENT)
 HSTS_MAX_AGE_SECONDS = _get_int("HSTS_MAX_AGE_SECONDS", 31536000)
 CONTENT_SECURITY_POLICY = _get(
     "CONTENT_SECURITY_POLICY",
@@ -310,9 +375,19 @@ STORAGE_SIGNED_URL_EXPIRES_SECONDS = _get_int("STORAGE_SIGNED_URL_EXPIRES_SECOND
 # Malware scanning
 MALWARE_SCAN_ENABLED = _get_bool("MALWARE_SCAN_ENABLED", False)
 MALWARE_SCAN_PROVIDER = (_get("MALWARE_SCAN_PROVIDER", "clamav") or "clamav").strip().lower()
-CLAMAV_HOST = _get("CLAMAV_HOST", "127.0.0.1")
+# The local loopback default is a development/test convenience only. Hardened
+# environments must configure an explicit endpoint (which may deliberately be
+# localhost for a sidecar). The default is never substituted there.
+_clamav_host_default = "" if IS_HARDENED_ENVIRONMENT else "127.0.0.1"
+CLAMAV_HOST = (
+    _get("CLAMAV_HOST", _clamav_host_default) or ""
+).strip()
 CLAMAV_PORT = _get_int("CLAMAV_PORT", 3310)
 CLAMAV_TIMEOUT_SECONDS = _get_int("CLAMAV_TIMEOUT_SECONDS", 30)
+CLAMAV_MIN_PORT = 1
+CLAMAV_MAX_PORT = 65535
+# Bounded scanner timeout: at least 1 second, at most 5 minutes.
+CLAMAV_MAX_TIMEOUT_SECONDS = 300
 
 # Document retention (days). 0 disables automatic expiry.
 DOCUMENT_RETENTION_DAYS = _get_int("DOCUMENT_RETENTION_DAYS", 0)
@@ -360,32 +435,82 @@ def validate_runtime_configuration() -> None:
     """
     errors: list[str] = []
 
-    if IS_PRODUCTION:
+    if IS_HARDENED_ENVIRONMENT:
         if DEBUG:
-            errors.append("DEBUG must be false in production")
+            errors.append(f"DEBUG must be false in {ENVIRONMENT}")
         if TESTING:
-            errors.append("TESTING must be false in production")
+            errors.append(f"TESTING must be false in {ENVIRONMENT}")
+        if OTP_DEBUG_LOG:
+            errors.append(f"OTP_DEBUG_LOG must be false in {ENVIRONMENT}")
         if EXPOSE_DOCS:
-            errors.append("EXPOSE_DOCS must be false in production")
+            errors.append(f"EXPOSE_DOCS must be false in {ENVIRONMENT}")
+
+    if IS_HARDENED_ENVIRONMENT:
         if not CORS_ALLOWED_ORIGINS:
-            errors.append("CORS_ALLOWED_ORIGINS must be explicitly configured in production")
-        if _cors_has_wildcard:
-            errors.append("Wildcard CORS is not allowed in production")
+            errors.append(
+                f"CORS_ALLOWED_ORIGINS must be explicitly configured in {ENVIRONMENT}"
+            )
         if CORS_ALLOWED_ORIGIN_REGEX:
             errors.append(
-                "CORS_ALLOWED_ORIGIN_REGEX is not allowed in production; "
+                f"CORS_ALLOWED_ORIGIN_REGEX is not allowed in {ENVIRONMENT}; "
                 "use explicit CORS_ALLOWED_ORIGINS"
             )
         if not TRUSTED_HOSTS:
-            errors.append("TRUSTED_HOSTS must be explicitly configured in production")
+            errors.append(
+                f"TRUSTED_HOSTS must be explicitly configured in {ENVIRONMENT}"
+            )
         if any(h == "*" for h in TRUSTED_HOSTS):
-            errors.append("Wildcard TRUSTED_HOSTS is not allowed in production")
-        if ALLOW_CREDENTIALS and _cors_has_wildcard:
-            errors.append("Wildcard CORS cannot be used when credentials are enabled")
+            errors.append(f"Wildcard TRUSTED_HOSTS is not allowed in {ENVIRONMENT}")
+
+    if IS_PRODUCTION:
+        if _cors_has_wildcard:
+            errors.append("Wildcard CORS is not allowed in production")
         if _looks_unsafe_secret(JWT_SECRET_KEY):
             errors.append("JWT_SECRET_KEY is missing or unsafe for production")
         if _looks_unsafe_secret(QUOTE_SIGNING_SECRET):
             errors.append("QUOTE_SIGNING_SECRET is missing or unsafe for production")
+        if STORAGE_PROVIDER != "s3":
+            errors.append("STORAGE_PROVIDER must be s3 for production")
+        elif not STORAGE_BUCKET.strip():
+            errors.append("STORAGE_BUCKET must be configured for production")
+        if not MALWARE_SCAN_ENABLED:
+            errors.append("MALWARE_SCAN_ENABLED must be true in production")
+        if MALWARE_SCAN_PROVIDER != "clamav":
+            errors.append("MALWARE_SCAN_PROVIDER must be clamav in production")
+        if not CLAMAV_HOST:
+            errors.append("CLAMAV_HOST must be explicitly configured in production")
+        if not (CLAMAV_MIN_PORT <= CLAMAV_PORT <= CLAMAV_MAX_PORT):
+            errors.append(
+                "CLAMAV_PORT must be between 1 and 65535 in production"
+            )
+        if not (1 <= CLAMAV_TIMEOUT_SECONDS <= CLAMAV_MAX_TIMEOUT_SECONDS):
+            errors.append(
+                "CLAMAV_TIMEOUT_SECONDS must be between 1 and "
+                f"{CLAMAV_MAX_TIMEOUT_SECONDS} in production"
+            )
+
+    if IS_STAGING:
+        if _looks_unsafe_secret(JWT_SECRET_KEY):
+            errors.append("JWT_SECRET_KEY is missing or unsafe for staging")
+        if _looks_unsafe_secret(QUOTE_SIGNING_SECRET):
+            errors.append("QUOTE_SIGNING_SECRET is missing or unsafe for staging")
+        if STORAGE_PROVIDER != "s3":
+            errors.append("STORAGE_PROVIDER must be s3 for staging")
+        elif not STORAGE_BUCKET.strip():
+            errors.append("STORAGE_BUCKET must be configured for staging")
+        if not MALWARE_SCAN_ENABLED:
+            errors.append("MALWARE_SCAN_ENABLED must be true in staging")
+        if MALWARE_SCAN_PROVIDER != "clamav":
+            errors.append("MALWARE_SCAN_PROVIDER must be clamav in staging")
+        if not CLAMAV_HOST:
+            errors.append("CLAMAV_HOST must be explicitly configured in staging")
+        if not (CLAMAV_MIN_PORT <= CLAMAV_PORT <= CLAMAV_MAX_PORT):
+            errors.append("CLAMAV_PORT must be between 1 and 65535 in staging")
+        if not (1 <= CLAMAV_TIMEOUT_SECONDS <= CLAMAV_MAX_TIMEOUT_SECONDS):
+            errors.append(
+                "CLAMAV_TIMEOUT_SECONDS must be between 1 and "
+                f"{CLAMAV_MAX_TIMEOUT_SECONDS} in staging"
+            )
 
     # Apply to all envs: wildcard+credentials is never safe.
     if _cors_has_wildcard and ALLOW_CREDENTIALS:

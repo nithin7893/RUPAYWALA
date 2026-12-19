@@ -48,6 +48,14 @@ class Payment(Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     plan_id = Column(Integer, ForeignKey("subscription_plans.id"), nullable=True)
+    #: Version priced when the intent was created. Activation snapshots exactly
+    #: these terms even if an admin edits the plan while the payment is pending.
+    plan_version_id = Column(
+        Integer,
+        ForeignKey("subscription_plan_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     payment_type = Column(PAYMENT_TYPE, default=PaymentType.subscription, nullable=False)
     related_request_id = Column(

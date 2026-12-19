@@ -43,6 +43,7 @@ from app.models.subscription_family_member import SubscriptionFamilyMember
 from app.services import map_service as maps
 from app.services.pricing_service import PricingConfig, build_quote, get_pricing_config
 from app.services.subscription_service import SubscriptionService
+from app.services.visit_service import VisitService
 
 logger = logging.getLogger(__name__)
 
@@ -399,6 +400,61 @@ def _coord_equal(client_value: float, stored_value) -> bool:
     return left == right
 
 
+def _snapshot_fields_from_payload(payload, *, latitude: Decimal, longitude: Decimal) -> dict:
+    """Extract non-signed service-location snapshot metadata.
+
+    The signed pricing/location authority remains customer_latitude/longitude/
+    address/place_id. Snapshot fields preserve the exact booking-time selection
+    for display and audit.
+
+    Rule (explicit): if the client supplies service_latitude/longitude they must
+    match the signed/priced customer coordinates; otherwise the request is
+    rejected. When omitted, snapshot coords default to the signed coordinates.
+    This prevents mismatched audit/display data while preserving pricing authority.
+    """
+    def _clean(v, max_len=None):
+        if v is None:
+            return None
+        s = str(v).strip()
+        if not s:
+            return None
+        return s[:max_len] if max_len else s
+
+    raw_lat = getattr(payload, "service_latitude", None)
+    raw_lng = getattr(payload, "service_longitude", None)
+    if raw_lat is not None or raw_lng is not None:
+        if raw_lat is None or raw_lng is None:
+            raise HTTPException(status_code=400, detail="Both service_latitude and service_longitude are required")
+        try:
+            s_lat = _dec(raw_lat).quantize(_COORD_QUANTUM, rounding=ROUND_HALF_UP)
+            s_lng = _dec(raw_lng).quantize(_COORD_QUANTUM, rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid service location coordinates")
+        p_lat = _dec(latitude).quantize(_COORD_QUANTUM, rounding=ROUND_HALF_UP)
+        p_lng = _dec(longitude).quantize(_COORD_QUANTUM, rounding=ROUND_HALF_UP)
+        if s_lat != p_lat or s_lng != p_lng:
+            raise HTTPException(status_code=400, detail="Service location coordinates must match the selected priced coordinates")
+
+    snap_lat = latitude
+    snap_lng = longitude
+
+    formatted = _clean(getattr(payload, "service_formatted_address", None), 1000)
+    customer_address = _clean(getattr(payload, "customer_address", None), 1000)
+    return {
+        "service_address_line": _clean(getattr(payload, "service_address_line", None), 255),
+        "service_area": _clean(getattr(payload, "service_area", None), 200),
+        "service_city": _clean(getattr(payload, "service_city", None), 100),
+        "service_state": _clean(getattr(payload, "service_state", None), 100),
+        "service_postal_code": _clean(getattr(payload, "service_postal_code", None), 20),
+        "service_formatted_address": formatted or customer_address,
+        "service_latitude": snap_lat,
+        "service_longitude": snap_lng,
+        "service_place_id": _clean(getattr(payload, "service_place_id", None), 200)
+        or _clean(getattr(payload, "customer_place_id", None), 200),
+        "service_location_type": _clean(getattr(payload, "service_location_type", None), 30),
+    }
+
+
 def _binding_mismatch(quote: ServiceQuote, payload) -> str | None:
     if payload.service_type_id != quote.service_type_id:
         return "That quotation is for a different service"
@@ -429,23 +485,31 @@ class QuoteService:
             payload.customer_latitude, payload.customer_longitude
         )
 
-        # Same entitlement authorization the existing request flow uses.
-        subscription, visit_required = SubscriptionService.authorize_request(
-            db,
-            user.id,
-            service.code if service is not None else payload.request_type,
-        )
-
+        # Resolve the subscription and family membership first, then let the
+        # central entitlement engine authorise the service for that member.
+        subscription = VisitService.get_active_subscription(db, user.id)
+        if subscription is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Choose an active subscription to request a service.",
+            )
         family_member = None
         if payload.family_member_id is not None:
             family_member = _family_member_for_subscription(
                 db, subscription.id, payload.family_member_id
             )
-            if family_member is None:
+            if family_member is None or not family_member.is_active:
                 raise HTTPException(
                     status_code=404,
                     detail="Family member is not authorized for this subscription",
                 )
+        subscription, visit_required = SubscriptionService.authorize_request(
+            db,
+            user.id,
+            service.code if service is not None else payload.request_type,
+            service_type_id=service.id if service is not None else None,
+            family_member_id=family_member.id if family_member is not None else None,
+        )
 
         policy = _validate_policy(db, user.id, payload.policy_id)
         branch = _active_branch(db, payload.branch_id)
@@ -468,6 +532,7 @@ class QuoteService:
             duration_minutes = 0.0
 
         price = build_quote(distance_km=distance_km, config=config, base_amount=0.0)
+        snapshot = _snapshot_fields_from_payload(payload, latitude=latitude, longitude=longitude)
 
         now = datetime.utcnow()
         validity = max(1, int(QUOTE_VALIDITY_MINUTES))
@@ -487,6 +552,14 @@ class QuoteService:
             customer_longitude=longitude,
             customer_address=payload.customer_address.strip(),
             customer_place_id=payload.customer_place_id,
+            # Non-signed service-location metadata snapshot (pricing coords above remain signed).
+            service_address_line=snapshot["service_address_line"],
+            service_area=snapshot["service_area"],
+            service_city=snapshot["service_city"],
+            service_state=snapshot["service_state"],
+            service_postal_code=snapshot["service_postal_code"],
+            service_formatted_address=snapshot["service_formatted_address"],
+            service_location_type=snapshot["service_location_type"],
             distance_km=_dec(price.distance_km),
             duration_minutes=_dec(round(duration_minutes, 1)),
             distance_rate_config_id=config.config_id,
@@ -662,10 +735,23 @@ class QuoteService:
         _validate_policy(db, user.id, quote.policy_id)
         _active_branch(db, quote.branch_id)
 
+        family_member = None
+        if quote.family_member_id is not None:
+            family_member = _family_member_for_subscription(
+                db, quote.subscription_id, quote.family_member_id
+            )
+            if family_member is None or not family_member.is_active:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The family member on this quotation is no longer authorized",
+                )
+
         subscription, visit_required = SubscriptionService.authorize_request(
             db,
             user.id,
             service.code if service is not None else quote.request_type,
+            service_type_id=service.id if service is not None else None,
+            family_member_id=family_member.id if family_member is not None else None,
         )
         if subscription.id != quote.subscription_id:
             raise HTTPException(
@@ -677,15 +763,6 @@ class QuoteService:
                 status_code=409,
                 detail="This service is no longer covered the same way. Please request a new quote.",
             )
-        if quote.family_member_id is not None:
-            family_member = _family_member_for_subscription(
-                db, subscription.id, quote.family_member_id
-            )
-            if family_member is None:
-                raise HTTPException(
-                    status_code=409,
-                    detail="The family member on this quotation is no longer authorized",
-                )
 
         requires_payment = bool(quote.requires_payment) or float(
             quote.extra_charge or 0
@@ -701,6 +778,17 @@ class QuoteService:
             customer_longitude=quote.customer_longitude,
             customer_address=quote.customer_address,
             customer_place_id=quote.customer_place_id,
+            # Booking-time service location snapshot (authoritative coords come from signed quote).
+            service_address_line=getattr(quote, "service_address_line", None),
+            service_area=getattr(quote, "service_area", None),
+            service_city=getattr(quote, "service_city", None),
+            service_state=getattr(quote, "service_state", None),
+            service_postal_code=getattr(quote, "service_postal_code", None),
+            service_formatted_address=getattr(quote, "service_formatted_address", None) or quote.customer_address,
+            service_latitude=quote.customer_latitude,
+            service_longitude=quote.customer_longitude,
+            service_place_id=getattr(quote, "service_place_id", None) or quote.customer_place_id,
+            service_location_type=getattr(quote, "service_location_type", None),
             branch_id=quote.branch_id,
             distance_km=quote.distance_km,
             duration_minutes=quote.duration_minutes,

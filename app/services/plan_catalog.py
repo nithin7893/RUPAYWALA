@@ -1,8 +1,24 @@
-"""Canonical, idempotent subscription catalog seeding."""
+"""Canonical, idempotent subscription catalog seeding.
 
-from sqlalchemy import func, or_, text
+Safety contract
+---------------
+Seeding only **inserts missing canonical plans**. It never updates, re-prices,
+re-features, re-publishes or deactivates an existing row. An administrator's
+price, benefits, service mappings, activation/archive state and IDs are always
+preserved across restarts.
+
+New canonical rows are published with an immutable version 1 and an explicit
+service map, except a family plan whose member limit is unconfigured: NULL means
+"not configured", so such a plan stays hidden until an administrator sets the
+limit and publishes it. Existing rows are left exactly as they are; legacy rows
+are versioned lazily on first publish, edit or purchase.
+"""
+
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
+from app.services.entitlement_service import default_service_mapping_values
+from app.models.plan_service_entitlement import PlanServiceEntitlement
 from app.models.subscription_plan import SubscriptionPlan
 
 
@@ -150,7 +166,7 @@ _PLANS = (
             "One-year digital document storage entitlement",
             "Priority support",
             "Claim submission assistance",
-            "Additional visits and extended-family limit are not yet configured",
+            "Additional visits and extended-family limit are awaiting admin configuration",
         ],
         "price": 1999,
         "visits_included": 5,
@@ -166,6 +182,8 @@ _PLANS = (
         "sort_order": 70,
     },
 )
+
+_FAMILY_CODES = {"family", "premium_family"}
 
 
 def _ensure_subscription_plans_sequence(db: Session) -> None:
@@ -221,8 +239,51 @@ def _ensure_subscription_plans_sequence(db: Session) -> None:
 _SEED_ADVISORY_LOCK_KEY = "rupaywala:subscription_plan_seed"
 
 
+def _insert_canonical_plan(db: Session, values: dict) -> SubscriptionPlan:
+    from app.services.plan_admin_service import ensure_current_version
+
+    code = values["code"]
+    plan_type = "family" if code in _FAMILY_CODES else "individual"
+    # A family plan with no member limit is unconfigured, not unlimited. Keep it
+    # hidden (but active) so it cannot be bought until an admin sets the limit.
+    family_unconfigured = (
+        plan_type == "family" and values.get("max_family_members") is None
+    )
+    publish = not family_unconfigured
+    plan = SubscriptionPlan(
+        **values,
+        currency="INR",
+        plan_type=plan_type,
+        family_visit_mode="shared",
+        family_benefit_mode="shared",
+        validity_value=365,
+        validity_unit="days",
+        validity_days=365,
+        unlimited_visits=False,
+        addon_eligibility=_ADD_ONS,
+        is_active=True,
+        is_published=publish,
+        is_archived=False,
+        is_seeded=True,
+        recommended=False,
+    )
+    db.add(plan)
+    db.flush()
+
+    # Publish an explicit service map immediately; legacy hidden fallbacks are
+    # not used for newly seeded plans.
+    for mapping in default_service_mapping_values(db, plan):
+        db.add(PlanServiceEntitlement(plan_id=plan.id, **mapping))
+    db.flush()
+    if publish:
+        ensure_current_version(
+            db, plan, actor_id=None, change_summary="Canonical seed plan published"
+        )
+    return plan
+
+
 def seed_subscription_plans(db: Session) -> None:
-    """Create/update only canonical rows and archive plans outside the catalog."""
+    """Insert missing canonical plans only. Never touch an existing row."""
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         # Serialize concurrent startup workers. Transaction-scoped lock releases
@@ -234,60 +295,15 @@ def seed_subscription_plans(db: Session) -> None:
 
     _ensure_subscription_plans_sequence(db)
 
-    catalog_codes = {plan["code"] for plan in _PLANS}
     for values in _PLANS:
-        plan = (
+        existing = (
             db.query(SubscriptionPlan)
             .filter(SubscriptionPlan.code == values["code"])
             .first()
         )
-        data = {
-            **values,
-            "validity_days": 365,
-            "addon_eligibility": _ADD_ONS,
-        }
-        if plan is None:
-            plan = SubscriptionPlan(**data, is_active=True)
-            db.add(plan)
-        else:
-            for key, value in data.items():
-                if values["code"] == "premium_family" and key in {
-                    "additional_visits",
-                    "max_family_members",
-                    "max_adult_members",
-                    "max_child_members",
-                }:
-                    continue
-                setattr(plan, key, value)
+        if existing is not None:
+            # Deliberately do nothing: an administrator's state is authoritative.
+            continue
+        _insert_canonical_plan(db, values)
 
-        if values["code"] == "premium_family":
-            configured = (
-                plan.additional_visits is not None
-                and plan.max_family_members is not None
-            )
-            plan.features = [
-                feature
-                for feature in values["features"]
-                if "not yet configured" not in feature
-            ]
-            if configured:
-                plan.features.append(
-                    "Additional home visits and extended-family limit are configured"
-                )
-            else:
-                plan.features.append(
-                    "Additional visits and extended-family limit are awaiting admin configuration"
-                )
-
-    (
-        db.query(SubscriptionPlan)
-        .filter(
-            SubscriptionPlan.is_active.is_(True),
-            or_(
-                SubscriptionPlan.code.is_(None),
-                SubscriptionPlan.code.notin_(catalog_codes),
-            ),
-        )
-        .update({SubscriptionPlan.is_active: False}, synchronize_session=False)
-    )
     db.commit()

@@ -33,11 +33,13 @@ from app.config import (
     UPI_PAYEE_NAME,
 )
 from app.models.payment import Payment, PaymentStatus, PaymentType
+from app.models.plan_version import SubscriptionPlanVersion
 from app.models.service_request import RequestStatus
 from app.models.subscription_plan import SubscriptionPlan
 from app.models.user import User
 from app.services.quote_service import QuoteService
 from app.services.request_status_service import RequestStatusService
+from app.services import plan_admin_service
 from app.services.subscription_service import SubscriptionService
 
 logger = logging.getLogger(__name__)
@@ -86,18 +88,28 @@ class PaymentService:
 
         now = datetime.utcnow()
         txn_id = str(uuid.uuid4())
-        price = _q(plan.price)
+
+        # Bind the immutable version now. An admin edit while this payment is
+        # pending will create a new version for future purchases, never mutate
+        # the terms quoted here.
+        version = plan_admin_service.ensure_current_version(
+            db, plan, change_summary="Version bound to payment intent"
+        )
+        config = version.snapshot if isinstance(version.snapshot, dict) else {}
+        price = _q(config.get("price") if config.get("price") is not None else plan.price)
+        currency = (config.get("currency") or plan.currency or "INR").upper()
 
         payment = Payment(
             txn_id=txn_id,
             user_id=user.id,
             plan_id=plan.id,
+            plan_version_id=version.id,
             payment_type=PaymentType.subscription,
             base_amount=price,
             extra_charge=Decimal("0"),
             tax_amount=Decimal("0"),
             amount=price,
-            currency="INR",
+            currency=currency,
             status=PaymentStatus.pending,
             idempotency_key=idempotency_key,
             qr_generated_at=now,
@@ -456,17 +468,80 @@ class PaymentService:
         # must never be turned into a successful charge.
         if payment.payment_type == PaymentType.extra_charge:
             PaymentService._validate_extra_charge_approval(db, payment)
-
-        payment.status = PaymentStatus.success
-
-        if payment.payment_type == PaymentType.extra_charge:
+            payment.status = PaymentStatus.success
             PaymentService._activate_extra_charge(db, payment)
         else:
-            PaymentService._activate_subscription(db, payment)
+            # Resolve the immutable version *before* marking the payment
+            # successful. An unprovable legacy intent fails here and stays
+            # pending; it is never activated with today's plan terms.
+            version = PaymentService._resolve_subscription_version(db, payment)
+            payment.status = PaymentStatus.success
+            PaymentService._activate_subscription(db, payment, version)
 
         db.commit()
         db.refresh(payment)
         return payment
+
+    @staticmethod
+    def _resolve_subscription_version(
+        db: Session, payment: Payment
+    ) -> SubscriptionPlanVersion:
+        """Return the exact immutable version the intent was priced under.
+
+        A bound payment is authoritative. A legacy unbound payment is only
+        accepted when an earlier immutable version for the same plan, amount and
+        currency can be proven to predate the intent. Otherwise the caller must
+        re-quote or expire the payment rather than silently apply new terms.
+        """
+        if payment.plan_version_id:
+            version = db.get(SubscriptionPlanVersion, payment.plan_version_id)
+            if version is not None:
+                return version
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "The plan version bound to this payment no longer exists. "
+                    "Re-quote the payment before verifying it."
+                ),
+            )
+
+        intent_time = payment.created_at
+        candidates: list[SubscriptionPlanVersion] = []
+        if intent_time is not None:
+            candidates = (
+                db.query(SubscriptionPlanVersion)
+                .filter(
+                    SubscriptionPlanVersion.plan_id == payment.plan_id,
+                    SubscriptionPlanVersion.created_at <= intent_time,
+                )
+                .order_by(SubscriptionPlanVersion.version_number.desc())
+                .all()
+            )
+
+        payment_currency = (payment.currency or "INR").upper()
+        payment_amount = _q(payment.amount or 0)
+        for version in candidates:
+            snapshot = version.snapshot if isinstance(version.snapshot, dict) else {}
+            snapshot_price = snapshot.get("price")
+            snapshot_currency = (snapshot.get("currency") or "INR").upper()
+            if (
+                snapshot_price is not None
+                and _q(snapshot_price) == payment_amount
+                and snapshot_currency == payment_currency
+            ):
+                # Bind the proven version so a retry is idempotent.
+                payment.plan_version_id = version.id
+                db.flush()
+                return version
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This payment was created before immutable plan versions and its "
+                "original terms cannot be proven. Re-quote it or let it expire "
+                "before collecting payment again."
+            ),
+        )
 
     @staticmethod
     def _validate_extra_charge_approval(db: Session, payment: Payment) -> None:
@@ -540,7 +615,9 @@ class PaymentService:
             request.status = RequestStatus.waiting_for_assignment
 
     @staticmethod
-    def _activate_subscription(db: Session, payment: Payment) -> None:
+    def _activate_subscription(
+        db: Session, payment: Payment, version: SubscriptionPlanVersion
+    ) -> None:
         user = db.get(User, payment.user_id)
         if user is None:
             raise HTTPException(status_code=409, detail="The customer account no longer exists")
@@ -552,7 +629,12 @@ class PaymentService:
             raise HTTPException(status_code=409, detail="This plan is no longer available")
 
         SubscriptionService.activate_for_payment(
-            db, user=user, plan=plan, payment_id=payment.id
+            db,
+            user=user,
+            plan=plan,
+            payment_id=payment.id,
+            version=version,
+            payment=payment,
         )
 
     # ------------------------------------------------------------------

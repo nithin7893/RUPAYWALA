@@ -1,8 +1,23 @@
-import math
+﻿import math
 from datetime import datetime
 from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+LOCATION_TYPES = {"current_location", "saved_home", "other_address"}
+
+
+def _strip_required_text(v: str) -> str:
+    value = (v or "").strip()
+    if not value:
+        raise ValueError("This field is required")
+    return value
+
+
+def _validate_lat_lng_pair(lat: float, lng: float) -> None:
+    if lat == 0.0 and lng == 0.0:
+        raise ValueError("Enter a valid service location")
 
 
 # ======================================================================
@@ -47,6 +62,16 @@ class PlaceDetailsRequest(BaseModel):
     session_token: Optional[str] = Field(default=None, max_length=128)
 
 
+class ReverseGeocodeRequest(BaseModel):
+    latitude: float = Field(..., ge=-90, le=90)
+    longitude: float = Field(..., ge=-180, le=180)
+
+    @model_validator(mode="after")
+    def _reject_origin(self) -> "ReverseGeocodeRequest":
+        _validate_lat_lng_pair(self.latitude, self.longitude)
+        return self
+
+
 # ======================================================================
 # Distance / charge
 # ======================================================================
@@ -81,9 +106,57 @@ class DistanceQuoteResponse(BaseModel):
 
 
 # ======================================================================
+# Shared service-location snapshot (booking-time, not signed pricing)
+# ======================================================================
+class ServiceLocationSnapshot(BaseModel):
+    service_location_type: Optional[str] = Field(default=None, max_length=30)
+    service_address_line: Optional[str] = Field(default=None, max_length=255)
+    service_area: Optional[str] = Field(default=None, max_length=200)
+    service_city: Optional[str] = Field(default=None, max_length=100)
+    service_state: Optional[str] = Field(default=None, max_length=100)
+    service_postal_code: Optional[str] = Field(default=None, max_length=20)
+    service_formatted_address: Optional[str] = Field(default=None, max_length=1000)
+    service_latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    service_longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+    service_place_id: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("service_location_type")
+    @classmethod
+    def _validate_location_type(cls, v):
+        if v is None or str(v).strip() == "":
+            return None
+        value = str(v).strip()
+        if value not in LOCATION_TYPES:
+            raise ValueError(
+                "service_location_type must be one of: current_location, saved_home, other_address"
+            )
+        return value
+
+    @field_validator("service_postal_code")
+    @classmethod
+    def _validate_postal(cls, v):
+        if v is None or str(v).strip() == "":
+            return None
+        value = str(v).strip()
+        if not value.isdigit() or len(value) != 6:
+            raise ValueError("PIN code must be 6 digits")
+        return value
+
+    @model_validator(mode="after")
+    def _check_snapshot_coords(self):
+        lat, lng = self.service_latitude, self.service_longitude
+        if lat is None and lng is None:
+            return self
+        if lat is None or lng is None:
+            raise ValueError("Both service_latitude and service_longitude are required")
+        _validate_lat_lng_pair(float(lat), float(lng))
+        return self
+
+
+# ======================================================================
 # Fixed, persisted quotation
 # ======================================================================
-class QuoteCreate(BaseModel):
+class QuoteCreate(ServiceLocationSnapshot):
     """Inputs for a fixed quotation.
 
     The client never supplies a price, distance, tax or amount. Every monetary
@@ -101,6 +174,13 @@ class QuoteCreate(BaseModel):
     customer_longitude: float = Field(..., ge=-180, le=180)
     customer_address: str = Field(..., min_length=5, max_length=1000)
     customer_place_id: Optional[str] = Field(default=None, max_length=200)
+
+    # Optional preferred appointment slot (requested, not confirmed).
+    preferred_slot_start: Optional[datetime] = None
+    preferred_slot_end: Optional[datetime] = None
+    alternate_slot_start: Optional[datetime] = None
+    alternate_slot_end: Optional[datetime] = None
+    scheduling_instructions: Optional[str] = Field(default=None, max_length=1000)
 
     @field_validator("request_type", "customer_address")
     @classmethod
@@ -157,6 +237,18 @@ class QuoteResponse(BaseModel):
     within_threshold: bool = False
     requires_payment: bool = False
 
+    # Service location snapshot (booking context)
+    service_location_type: Optional[str] = None
+    service_address_line: Optional[str] = None
+    service_area: Optional[str] = None
+    service_city: Optional[str] = None
+    service_state: Optional[str] = None
+    service_postal_code: Optional[str] = None
+    service_formatted_address: Optional[str] = None
+    service_latitude: Optional[float] = None
+    service_longitude: Optional[float] = None
+    service_place_id: Optional[str] = None
+
     created_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
     consumed_at: Optional[datetime] = None
@@ -166,7 +258,15 @@ class QuoteResponse(BaseModel):
 # ======================================================================
 # Service request
 # ======================================================================
-class ServiceRequestCreate(BaseModel):
+class SchedulingSlotInput(BaseModel):
+    preferred_slot_start: Optional[datetime] = None
+    preferred_slot_end: Optional[datetime] = None
+    alternate_slot_start: Optional[datetime] = None
+    alternate_slot_end: Optional[datetime] = None
+    scheduling_instructions: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ServiceRequestCreate(ServiceLocationSnapshot):
     policy_id: int = Field(..., gt=0)
     family_member_id: Optional[int] = Field(default=None, gt=0)
     request_type: str = Field(..., min_length=2, max_length=100)
@@ -183,6 +283,13 @@ class ServiceRequestCreate(BaseModel):
     # Additive and optional: existing clients can keep using the legacy
     # recalculation path, while quote-backed submissions are fixed-price.
     quote_id: Optional[str] = Field(default=None, max_length=128)
+
+    # Optional preferred appointment slot (requested, not confirmed).
+    preferred_slot_start: Optional[datetime] = None
+    preferred_slot_end: Optional[datetime] = None
+    alternate_slot_start: Optional[datetime] = None
+    alternate_slot_end: Optional[datetime] = None
+    scheduling_instructions: Optional[str] = Field(default=None, max_length=1000)
 
     @field_validator("request_type", "customer_address")
     @classmethod
@@ -208,6 +315,18 @@ class ServiceRequestResponse(BaseModel):
     customer_latitude: Optional[float] = None
     customer_longitude: Optional[float] = None
     customer_address: Optional[str] = None
+
+    # Service location snapshot (booking-time)
+    service_location_type: Optional[str] = None
+    service_address_line: Optional[str] = None
+    service_area: Optional[str] = None
+    service_city: Optional[str] = None
+    service_state: Optional[str] = None
+    service_postal_code: Optional[str] = None
+    service_formatted_address: Optional[str] = None
+    service_latitude: Optional[float] = None
+    service_longitude: Optional[float] = None
+    service_place_id: Optional[str] = None
 
     branch_id: Optional[int] = None
     branch_name: Optional[str] = None
@@ -244,6 +363,7 @@ class ServiceRequestResponse(BaseModel):
 
     assignment: Optional["AssignmentSummary"] = None
     payment: Optional["PaymentSummary"] = None
+    scheduling: Optional["SchedulingSummary"] = None
 
     assigned_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
@@ -270,6 +390,70 @@ class PaymentSummary(BaseModel):
     status: str
     utr_number: Optional[str] = None
     created_at: Optional[datetime] = None
+
+
+class SchedulingSummary(BaseModel):
+    scheduling_status: Optional[str] = None
+    scheduling_status_label: Optional[str] = None
+    preferred_slot_start: Optional[datetime] = None
+    preferred_slot_end: Optional[datetime] = None
+    alternate_slot_start: Optional[datetime] = None
+    alternate_slot_end: Optional[datetime] = None
+    proposed_slot_start: Optional[datetime] = None
+    proposed_slot_end: Optional[datetime] = None
+    confirmed_slot_start: Optional[datetime] = None
+    confirmed_slot_end: Optional[datetime] = None
+    scheduling_instructions: Optional[str] = None
+    slot_rejection_reason: Optional[str] = None
+    slot_reschedule_reason: Optional[str] = None
+    slot_reviewed_at: Optional[datetime] = None
+    slot_confirmed_at: Optional[datetime] = None
+
+
+class SchedulingHistoryItem(BaseModel):
+    id: int
+    action: str
+    from_status: Optional[str] = None
+    to_status: Optional[str] = None
+    requested_slot_start: Optional[datetime] = None
+    requested_slot_end: Optional[datetime] = None
+    proposed_slot_start: Optional[datetime] = None
+    proposed_slot_end: Optional[datetime] = None
+    confirmed_slot_start: Optional[datetime] = None
+    confirmed_slot_end: Optional[datetime] = None
+    actor_user_id: Optional[int] = None
+    actor_role: Optional[str] = None
+    note: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class SlotActionRequest(BaseModel):
+    preferred_slot_start: Optional[datetime] = None
+    preferred_slot_end: Optional[datetime] = None
+    alternate_slot_start: Optional[datetime] = None
+    alternate_slot_end: Optional[datetime] = None
+    proposed_slot_start: Optional[datetime] = None
+    proposed_slot_end: Optional[datetime] = None
+    note: Optional[str] = Field(default=None, max_length=1000)
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ProposeSlotRequest(BaseModel):
+    proposed_slot_start: datetime
+    proposed_slot_end: datetime
+    reason: Optional[str] = Field(default=None, max_length=1000)
+
+
+class RejectSlotRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+
+class RescheduleRequest(BaseModel):
+    preferred_slot_start: datetime
+    preferred_slot_end: datetime
+    alternate_slot_start: Optional[datetime] = None
+    alternate_slot_end: Optional[datetime] = None
+    note: Optional[str] = Field(default=None, max_length=1000)
 
 
 class ServiceTypeResponse(BaseModel):

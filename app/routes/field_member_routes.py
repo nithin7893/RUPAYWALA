@@ -31,6 +31,7 @@ from app.schemas.service_request_schema import ServiceRequestResponse
 from app.services.assignment_service import AssignmentService
 from app.services.notification_service import NotificationService
 from app.services.request_status_service import RequestStatusService
+from app.services.scheduling_service import SchedulingService
 from app.services.visit_service import VisitService
 from app.utils.dependencies import get_approved_field_member
 from app.services.document_service import DocumentService
@@ -43,6 +44,11 @@ router = APIRouter(prefix="/field-member", tags=["Field Member"])
 # ======================================================================
 # helpers
 # ======================================================================
+def _commit_with_scheduling_sync(db: Session, request: ServiceRequest, actor, actor_role: str = "field_member") -> None:
+    SchedulingService.sync_from_request_status(db, request, getattr(actor, "id", None), actor_role)
+    db.commit()
+
+
 def _job_response(db: Session, request: ServiceRequest, assignment: RequestAssignment) -> FieldMemberJobResponse:
     policy = db.get(Policy, request.policy_id) if request.policy_id else None
     profile = (
@@ -82,6 +88,14 @@ def _job_response(db: Session, request: ServiceRequest, assignment: RequestAssig
         started_at=request.started_at,
         completed_at=request.completed_at,
         created_at=request.created_at,
+        scheduling_status=request.scheduling_status,
+        scheduling_status_label=(lambda v: (
+            (lambda m: m.SCHEDULING_STATUS_LABELS.get(m.SchedulingStatus(v), v) if v in [e.value for e in m.SchedulingStatus] else v)
+            (__import__('app.models.service_appointment', fromlist=['SCHEDULING_STATUS_LABELS','SchedulingStatus']))
+        ) if v else None)(request.scheduling_status),
+        confirmed_slot_start=request.confirmed_slot_start,
+        confirmed_slot_end=request.confirmed_slot_end,
+        scheduling_instructions=request.scheduling_instructions,
     )
 
 
@@ -244,7 +258,7 @@ def start_request(
         reference_type="service_request",
         reference_id=request.id,
     )
-    db.commit()
+    _commit_with_scheduling_sync(db, request, _user if '_user' in locals() else user)
     db.refresh(request)
 
     from app.routes.service_routes import _build_response
@@ -328,7 +342,7 @@ def update_status(
     else:
         raise HTTPException(status_code=400, detail="Unsupported status")
 
-    db.commit()
+    _commit_with_scheduling_sync(db, request, _user if '_user' in locals() else user)
     db.refresh(request)
 
     from app.routes.service_routes import _build_response
@@ -392,7 +406,7 @@ def complete_request(
         reference_type="service_request",
         reference_id=request.id,
     )
-    db.commit()
+    _commit_with_scheduling_sync(db, request, _user if '_user' in locals() else user)
     db.refresh(request)
 
     from app.routes.service_routes import _build_response

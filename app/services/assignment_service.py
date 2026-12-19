@@ -105,7 +105,10 @@ class AssignmentService:
         db.flush()
 
         request.assigned_at = datetime.utcnow()
-        RequestStatusService.ensure_transition(request, RequestStatus.assigned)
+        # Reassignment may already be in `assigned`; normal assignment comes
+        # from waiting_for_assignment/payment_completed.
+        if request.status != RequestStatus.assigned:
+            RequestStatusService.ensure_transition(request, RequestStatus.assigned)
         db.flush()
 
         logger.info(

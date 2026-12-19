@@ -30,7 +30,10 @@ from app.models.request_assignment import AssignmentStatus, RequestAssignment
 from app.models.service_request import RequestStatus, ServiceRequest
 from app.models.subscription_family_member import SubscriptionFamilyMember
 from app.models.service_type import ServiceType
-from app.models.user import User
+from app.models.user import User, UserRole
+from app.models.service_appointment import SchedulingStatus
+from app.services.notification_service import NotificationService
+from app.models.notification import NotificationCategory
 from app.schemas.service_request_schema import (
     DistanceQuoteRequest,
     DistanceQuoteResponse,
@@ -38,17 +41,27 @@ from app.schemas.service_request_schema import (
     PlaceDetailsRequest,
     PlaceDetailsResponse,
     PlaceSuggestionResponse,
+    ProposeSlotRequest,
     QuoteCreate,
     QuoteResponse,
+    RejectSlotRequest,
+    RescheduleRequest,
+    ReverseGeocodeRequest,
+    SchedulingHistoryItem,
     ServiceRequestCreate,
     ServiceRequestResponse,
     ServiceTypeResponse,
 )
 from app.schemas.branch_schema import BranchResponse, BranchWithDistance
 from app.services import map_service as maps
+from app.services.entitlement_service import (
+    eligibility_summary,
+    service_catalogue_for_subscription,
+)
 from app.services.pricing_service import PricingConfig, build_quote, get_pricing_config
 from app.services.quote_service import QuoteService
 from app.services.request_status_service import RequestStatusService
+from app.services.scheduling_service import SchedulingService, _label as scheduling_label, _parse_status as parse_scheduling_status
 from app.services.subscription_service import SubscriptionService
 from app.services.visit_service import VisitService
 from app.utils.dependencies import customer_required
@@ -180,6 +193,30 @@ def _build_response(db: Session, request: ServiceRequest) -> ServiceRequestRespo
             "assigned_at": assignment.assigned_at,
         }
 
+    # Prefer booking-time snapshot; fall back to legacy customer_* fields.
+    service_lat = request.service_latitude if request.service_latitude is not None else request.customer_latitude
+    service_lng = request.service_longitude if request.service_longitude is not None else request.customer_longitude
+    service_addr = request.service_formatted_address or request.customer_address
+    scheduling = None
+    if getattr(request, "scheduling_status", None) or getattr(request, "preferred_slot_start", None) or getattr(request, "confirmed_slot_start", None):
+        scheduling = {
+            "scheduling_status": request.scheduling_status,
+            "scheduling_status_label": scheduling_label(parse_scheduling_status(request.scheduling_status)) if request.scheduling_status else None,
+            "preferred_slot_start": request.preferred_slot_start,
+            "preferred_slot_end": request.preferred_slot_end,
+            "alternate_slot_start": request.alternate_slot_start,
+            "alternate_slot_end": request.alternate_slot_end,
+            "proposed_slot_start": request.proposed_slot_start,
+            "proposed_slot_end": request.proposed_slot_end,
+            "confirmed_slot_start": request.confirmed_slot_start,
+            "confirmed_slot_end": request.confirmed_slot_end,
+            "scheduling_instructions": request.scheduling_instructions,
+            "slot_rejection_reason": request.slot_rejection_reason,
+            "slot_reschedule_reason": request.slot_reschedule_reason,
+            "slot_reviewed_at": request.slot_reviewed_at,
+            "slot_confirmed_at": request.slot_confirmed_at,
+        }
+
     return ServiceRequestResponse(
         id=request.id,
         reference=_reference(db, request.id),
@@ -192,6 +229,16 @@ def _build_response(db: Session, request: ServiceRequest) -> ServiceRequestRespo
         customer_latitude=float(request.customer_latitude) if request.customer_latitude else None,
         customer_longitude=float(request.customer_longitude) if request.customer_longitude else None,
         customer_address=request.customer_address,
+        service_location_type=getattr(request, "service_location_type", None),
+        service_address_line=getattr(request, "service_address_line", None),
+        service_area=getattr(request, "service_area", None),
+        service_city=getattr(request, "service_city", None),
+        service_state=getattr(request, "service_state", None),
+        service_postal_code=getattr(request, "service_postal_code", None),
+        service_formatted_address=service_addr,
+        service_latitude=float(service_lat) if service_lat is not None else None,
+        service_longitude=float(service_lng) if service_lng is not None else None,
+        service_place_id=getattr(request, "service_place_id", None) or request.customer_place_id,
         branch_id=request.branch_id,
         branch_name=branch.name if branch else None,
         branch_address=branch.address if branch else None,
@@ -226,10 +273,56 @@ def _build_response(db: Session, request: ServiceRequest) -> ServiceRequestRespo
         proof_document_id=request.proof_document_id,
         assignment=member_summary,
         payment=_payment_summary(db, request.id),
+        scheduling=scheduling,
         assigned_at=request.assigned_at,
         started_at=request.started_at,
         completed_at=request.completed_at,
         created_at=request.created_at,
+    )
+
+
+def _notify_admins_new_schedule(db: Session, request: ServiceRequest) -> None:
+    admins = db.query(User.id).filter(User.role == UserRole.admin).all()
+    for (admin_id,) in admins:
+        NotificationService.create(
+            db,
+            user_id=admin_id,
+            title="New service scheduling request",
+            message=f"Service request {request.id} has a preferred slot awaiting review.",
+            category=NotificationCategory.service_request,
+            reference_type="service_request",
+            reference_id=request.id,
+        )
+
+
+def _apply_preferred_slot(db: Session, request: ServiceRequest, payload, *, actor_user_id: int) -> None:
+    start = getattr(payload, "preferred_slot_start", None)
+    end = getattr(payload, "preferred_slot_end", None)
+    alt_start = getattr(payload, "alternate_slot_start", None)
+    alt_end = getattr(payload, "alternate_slot_end", None)
+    instructions = getattr(payload, "scheduling_instructions", None)
+    if not start and not end and not instructions and not alt_start and not alt_end:
+        return
+    SchedulingService.validate_slot(start, end)
+    if alt_start or alt_end:
+        SchedulingService.validate_slot(alt_start, alt_end)
+    request.preferred_slot_start = start
+    request.preferred_slot_end = end
+    request.alternate_slot_start = alt_start
+    request.alternate_slot_end = alt_end
+    request.scheduling_instructions = (instructions or None)
+    request.scheduling_status = SchedulingStatus.slot_requested.value
+    SchedulingService.log(
+        db,
+        request=request,
+        action="slot_requested",
+        from_status=None,
+        to_status=SchedulingStatus.slot_requested,
+        actor_user_id=actor_user_id,
+        actor_role="customer",
+        note=instructions,
+        requested_start=start,
+        requested_end=end,
     )
 
 
@@ -285,6 +378,16 @@ def _quote_summary(db: Session, quote) -> QuoteResponse:
         currency=quote.currency or "INR",
         within_threshold=bool(quote.within_threshold),
         requires_payment=bool(quote.requires_payment),
+        service_location_type=getattr(quote, "service_location_type", None),
+        service_address_line=getattr(quote, "service_address_line", None),
+        service_area=getattr(quote, "service_area", None),
+        service_city=getattr(quote, "service_city", None),
+        service_state=getattr(quote, "service_state", None),
+        service_postal_code=getattr(quote, "service_postal_code", None),
+        service_formatted_address=getattr(quote, "service_formatted_address", None) or quote.customer_address,
+        service_latitude=float(quote.customer_latitude) if quote.customer_latitude is not None else None,
+        service_longitude=float(quote.customer_longitude) if quote.customer_longitude is not None else None,
+        service_place_id=getattr(quote, "service_place_id", None) or quote.customer_place_id,
         created_at=quote.created_at,
         expires_at=quote.expires_at,
         consumed_at=quote.consumed_at,
@@ -335,6 +438,23 @@ def place_details(payload: PlaceDetailsRequest, _: User = Depends(customer_requi
     )
 
 
+@router.post("/reverse-geocode", response_model=PlaceDetailsResponse)
+def reverse_geocode(payload: ReverseGeocodeRequest, _: User = Depends(customer_required)):
+    """Resolve a map/GPS coordinate to a structured address."""
+    details = _maps_guard(lambda svc: svc.reverse_geocode(payload.latitude, payload.longitude))
+    return PlaceDetailsResponse(
+        place_id=details.place_id,
+        name=details.name,
+        address=details.address,
+        latitude=details.latitude,
+        longitude=details.longitude,
+        city=details.city,
+        state=details.state,
+        pincode=details.pincode,
+        country=details.country,
+    )
+
+
 @router.get("/service-types", response_model=list[ServiceTypeResponse])
 def list_service_types(db: Session = Depends(get_db), _: User = Depends(customer_required)):
     rows = (
@@ -350,6 +470,23 @@ def list_service_types(db: Session = Depends(get_db), _: User = Depends(customer
 def list_branches(db: Session = Depends(get_db), _: User = Depends(customer_required)):
     rows = db.query(Branch).filter(Branch.is_active.is_(True)).order_by(Branch.name).all()
     return rows
+
+
+@router.get("/catalogue/for-me")
+def service_catalogue_for_me(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(customer_required),
+):
+    """Every active service, flagged included/available for this customer.
+
+    The catalogue is always returned. Without an active subscription the rows
+    are browse-only and carry the subscription prompt, rather than disappearing.
+    """
+    subscription = VisitService.get_active_subscription(db, current_user.id)
+    return {
+        "eligibility": eligibility_summary(subscription),
+        "services": service_catalogue_for_subscription(db, subscription),
+    }
 
 
 # ======================================================================
@@ -576,6 +713,9 @@ def create_request(
     # cannot move the amount the customer was promised.
     if payload.quote_id:
         request = QuoteService.consume_for_request(db, user=current_user, payload=payload)
+        _apply_preferred_slot(db, request, payload, actor_user_id=current_user.id)
+        if request.scheduling_status:
+            _notify_admins_new_schedule(db, request)
         db.commit()
         db.refresh(request)
         return _build_response(db, request)
@@ -586,10 +726,14 @@ def create_request(
         if service_type is None or not service_type.is_active:
             raise HTTPException(status_code=404, detail="Service type not found")
 
-    # 1. Check active plan benefits before any external map or pricing work.
-    subscription, visit_required = SubscriptionService.authorize_request(
-        db, current_user.id, service_type.code if service_type else payload.request_type
-    )
+    # 1. Resolve the active subscription and any requested family member before
+    #    the central entitlement engine decides access. An inactive (removed)
+    #    member is never authorised, even if an old request referenced them.
+    subscription = VisitService.get_active_subscription(db, current_user.id)
+    if subscription is None:
+        raise HTTPException(
+            status_code=403, detail="Choose an active subscription to request a service."
+        )
     family_member = None
     if payload.family_member_id is not None:
         family_member = (
@@ -597,6 +741,7 @@ def create_request(
             .filter(
                 SubscriptionFamilyMember.id == payload.family_member_id,
                 SubscriptionFamilyMember.subscription_id == subscription.id,
+                SubscriptionFamilyMember.is_active.is_(True),
             )
             .first()
         )
@@ -604,6 +749,13 @@ def create_request(
             raise HTTPException(
                 status_code=404, detail="Family member is not authorized for this subscription"
             )
+    subscription, visit_required = SubscriptionService.authorize_request(
+        db,
+        current_user.id,
+        service_type.code if service_type else payload.request_type,
+        service_type_id=service_type.id if service_type else None,
+        family_member_id=family_member.id if family_member else None,
+    )
 
     # 2. Policy ownership.
     policy = db.get(Policy, payload.policy_id)
@@ -652,6 +804,13 @@ def create_request(
         quote = build_quote(distance_km=0.0, config=config, base_amount=0.0)
 
     requires_payment = quote.extra_charge > 0
+    # Pricing uses customer_latitude/longitude; snapshot must reflect the same selected location.
+    # Explicit rule: if client supplies service_latitude/longitude they must match the priced coords.
+    if payload.service_latitude is not None or payload.service_longitude is not None:
+        if payload.service_latitude is None or payload.service_longitude is None:
+            raise HTTPException(status_code=400, detail="Both service_latitude and service_longitude are required")
+        if round(float(payload.service_latitude), 7) != round(float(payload.customer_latitude), 7) or round(float(payload.service_longitude), 7) != round(float(payload.customer_longitude), 7):
+            raise HTTPException(status_code=400, detail="Service location coordinates must match the selected priced coordinates")
     request = ServiceRequest(
         user_id=current_user.id,
         policy_id=policy.id,
@@ -662,6 +821,16 @@ def create_request(
         customer_longitude=Decimal(str(payload.customer_longitude)),
         customer_address=payload.customer_address,
         customer_place_id=payload.customer_place_id,
+        service_address_line=(payload.service_address_line or None),
+        service_area=(payload.service_area or None),
+        service_city=(payload.service_city or None),
+        service_state=(payload.service_state or None),
+        service_postal_code=(payload.service_postal_code or None),
+        service_formatted_address=(payload.service_formatted_address or payload.customer_address),
+        service_latitude=Decimal(str(payload.customer_latitude)),
+        service_longitude=Decimal(str(payload.customer_longitude)),
+        service_place_id=(payload.service_place_id or payload.customer_place_id),
+        service_location_type=payload.service_location_type,
         branch_id=branch.id,
         distance_km=Decimal(str(quote.distance_km)),
         duration_minutes=Decimal(str(distance.duration_minutes)),
@@ -684,6 +853,19 @@ def create_request(
         ),
     )
     db.add(request)
+    db.flush()
+    _apply_preferred_slot(db, request, payload, actor_user_id=current_user.id)
+    if request.scheduling_status:
+        _notify_admins_new_schedule(db, request)
+        NotificationService.create(
+            db,
+            user_id=current_user.id,
+            title="Preferred slot submitted",
+            message="Your preferred service slot was submitted and is awaiting admin review.",
+            category=NotificationCategory.service_request,
+            reference_type="service_request",
+            reference_id=request.id,
+        )
     db.commit()
     db.refresh(request)
 
@@ -755,6 +937,7 @@ def cancel_request(
     RequestStatusService.cancel(
         db, request, actor_user_id=current_user.id, reason=reason or "Cancelled by customer"
     )
+    SchedulingService.sync_from_request_status(db, request, current_user.id, "customer")
     db.commit()
     db.refresh(request)
     return _build_response(db, request)

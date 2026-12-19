@@ -10,16 +10,18 @@ Security model
 * Login accepts a username OR a phone number, so a customer can use whichever
   they remember.
 * Google sign-in verifies Google's signature server-side; the email is only
-  trusted because Google proved it.
+  trusted because Google proved it. Existing accounts are resolved by
+  ``google_sub`` only and are never linked by email.
 * Every response includes the role so the app can route to the right shell.
 """
 
 import logging
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import Field
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -46,6 +48,7 @@ from app.services.otp_service import OTPService
 from app.services.subscription_service import SubscriptionService
 from app.utils import rate_limit
 from app.utils.dependencies import get_current_user
+from app.utils.proxy import client_ip
 from app.utils.jwt_handler import create_access_token
 from app.utils.security import (
     hash_password,
@@ -57,6 +60,14 @@ from app.utils.sms_service import normalise_phone
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+# Returned whenever a Google identity's verified email belongs to an existing
+# account that is not already linked to that Google subject. The message is
+# deliberately free of account details (no phone, username, role or status).
+GOOGLE_LINK_REQUIRED_DETAIL = (
+    "This email is already registered. Sign in with your existing login method. "
+    "Linking a Google account to an existing account is not available yet."
+)
 
 
 # ======================================================================
@@ -112,7 +123,10 @@ def _password_problem(payload: str) -> str | None:
 # ======================================================================
 # 1. Pre-login identity check
 # ======================================================================
-@router.post("/check-user")
+@router.post(
+    "/check-user",
+    dependencies=[Depends(rate_limit.rate_limit(20, 60, "auth-check-user"))],
+)
 def check_user(payload: PhoneOnly, db: Session = Depends(get_db)) -> dict:
     """Tell the app which screen to show next for a phone number."""
     phone = normalise_phone(payload.phone_number)
@@ -295,7 +309,11 @@ def email_login(payload: VerifyEmailOTPRequest, db: Session = Depends(get_db)) -
 # ======================================================================
 # 3. Registration (OTP proof + username + password)
 # ======================================================================
-@router.post("/register", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit.rate_limit(5, 60, "auth-register"))],
+)
 def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> AuthResponse:
     phone = normalise_phone(payload.phone_number)
     username = payload.username.strip().lower()
@@ -346,7 +364,11 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> AuthRes
     return _build_auth_response(db, user)
 
 
-@router.post("/register/email", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register/email",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit.rate_limit(5, 60, "auth-register-email"))],
+)
 def register_email(payload: EmailRegisterRequest, db: Session = Depends(get_db)) -> AuthResponse:
     email = payload.email.strip().lower()
     username = payload.username.strip().lower()
@@ -449,7 +471,72 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
 # ======================================================================
 # 5. Google sign-in
 # ======================================================================
-@router.post("/google")
+def _find_user_by_google_sub(db: Session, sub: str) -> User | None:
+    """Return the account already bound to this Google subject, if any.
+
+    Subject lookup is the only authoritative Google identity match. Email is
+    never used as a fallback identity key.
+    """
+    if not sub:
+        return None
+    return db.query(User).filter(User.google_sub == sub).first()
+
+
+def _find_users_by_email(db: Session, email: str) -> list[User]:
+    """Return accounts whose stored email matches, case-insensitively.
+
+    A list is returned because a legacy database may contain mixed-case rows
+    that are distinct under a case-sensitive unique constraint. The caller must
+    treat more than one match as ambiguous and refuse to authenticate.
+    """
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return []
+    return (
+        db.query(User)
+        .filter(func.lower(User.email) == normalized)
+        .all()
+    )
+
+
+def _suspended_account_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="This account has been suspended. Please contact support.",
+    )
+
+
+async def _google_login_rate_limit(request: Request) -> None:
+    """Apply common and access-token-specific limits to ``/auth/google``.
+
+    The common limits are checked for every request, including malformed
+    bodies. The access-token/tokeninfo path gets an additional stricter limit
+    because it performs an outbound request. If the body cannot be parsed the
+    common limits still apply; there is no bypass path.
+    """
+    ip = client_ip(request)
+    access_token_only = False
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+
+    if isinstance(body, dict):
+        access_token = body.get("access_token")
+        id_token = body.get("id_token")
+        # Match the route's precedence: a non-empty id_token is used when both
+        # are supplied, so only an access-token-only request is stricter.
+        access_token_only = bool(access_token) and not bool(id_token)
+
+    if access_token_only:
+        rate_limit.enforce(f"auth-google-access:{ip}", 5, 60)
+
+    rate_limit.enforce(f"auth-google-minute:{ip}", 10, 60)
+    rate_limit.enforce(f"auth-google-hour:{ip}", 30, 60 * 60)
+
+
+@router.post("/google", dependencies=[Depends(_google_login_rate_limit)])
 def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
     try:
         token = payload.token()
@@ -461,50 +548,86 @@ def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)) -> 
     else:
         identity = GoogleAuthService.verify_access_token(token)
 
-    if not identity.sub or "@" not in identity.email:
+    email = (identity.email or "").strip().lower()
+    if not identity.sub or not email or "@" not in email:
         raise HTTPException(status_code=401, detail="Google sign-in could not be verified")
 
-    user = (
-        db.query(User)
-        .filter(
-            or_(
-                User.google_sub == identity.sub,
-                User.email == identity.email,
-            )
-        )
-        .first()
-    )
-
-    if user is None:
-        user = User(
-            email=identity.email,
-            google_sub=identity.sub,
-            # Google-only accounts have no password until they set one.
-            password_hash=None,
-            role=UserRole.customer,
-            is_verified=True,
-            auth_provider=AuthProvider.google,
-            last_login_at=datetime.utcnow(),
-        )
-        db.add(user)
+    # Case A: the Google subject is already bound to an account. Authenticate
+    # that account and leave its identity fields untouched.
+    linked_user = _find_user_by_google_sub(db, identity.sub)
+    if linked_user is not None:
+        if linked_user.account_status.value != "active":
+            raise _suspended_account_error()
+        linked_user.last_login_at = datetime.utcnow()
         db.commit()
-        db.refresh(user)
-        logger.info("Google sign-in created user_id=%s", user.id)
-    else:
-        if user.google_sub is None:
-            user.google_sub = identity.sub
-        if not user.email:
-            user.email = identity.email
-        user.is_verified = True
-        if user.account_status.value != "active":
+        db.refresh(linked_user)
+        return _build_auth_response(db, linked_user)
+
+    # Cases B and C: the verified email belongs to an existing account, but that
+    # account is either not linked to Google (google_sub is empty) or is linked
+    # to a different Google subject. Neither is safe to authenticate or mutate
+    # implicitly; require explicit, re-authenticated linking instead.
+    email_matches = _find_users_by_email(db, email)
+    if len(email_matches) == 1:
+        existing = email_matches[0]
+        if existing.google_sub is not None and existing.google_sub != identity.sub:
+            # Case C: a different Google identity already owns this account.
             raise HTTPException(
-                status_code=403, detail="This account has been suspended. Please contact support."
+                status_code=status.HTTP_409_CONFLICT,
+                detail=GOOGLE_LINK_REQUIRED_DETAIL,
             )
-        user.last_login_at = datetime.utcnow()
-        db.commit()
-        db.refresh(user)
+        # Case B: existing account has no Google link. Do not auto-link.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=GOOGLE_LINK_REQUIRED_DETAIL,
+        )
+    if len(email_matches) > 1:
+        # Ambiguous legacy data (for example mixed-case duplicates). Never guess
+        # which account the caller owns.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=GOOGLE_LINK_REQUIRED_DETAIL,
+        )
 
-    return _build_auth_response(db, user)
+    # Case D: brand-new Google account. The token has already been verified;
+    # store only the normalized, Google-verified email.
+    new_user = User(
+        email=email,
+        google_sub=identity.sub,
+        # Google-only accounts have no password until they set one.
+        password_hash=None,
+        role=UserRole.customer,
+        is_verified=True,
+        email_verified=True,
+        phone_verified=False,
+        auth_provider=AuthProvider.google,
+        last_login_at=datetime.utcnow(),
+    )
+    db.add(new_user)
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent first-time login may have created the same subject (or
+        # the same email) between our lookup and commit. Roll back and resolve
+        # ONLY by subject; authenticating by email here could hand the caller
+        # another person's account.
+        db.rollback()
+        concurrent_user = _find_user_by_google_sub(db, identity.sub)
+        if concurrent_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Google sign-in could not be completed. Please try again.",
+            )
+        if concurrent_user.account_status.value != "active":
+            raise _suspended_account_error()
+        concurrent_user.last_login_at = datetime.utcnow()
+        db.commit()
+        db.refresh(concurrent_user)
+        return _build_auth_response(db, concurrent_user)
+
+    db.refresh(new_user)
+    logger.info("Google sign-in created user_id=%s", new_user.id)
+    return _build_auth_response(db, new_user)
 
 
 # ======================================================================

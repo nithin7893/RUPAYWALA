@@ -29,21 +29,25 @@ EXPECTED_PRICES = {
 }
 
 
-def test_catalog_is_idempotent_and_archives_non_catalog_plans(db):
+def test_catalog_is_idempotent_and_preserves_admin_plans(db):
     legacy = f.make_plan(db, plan_name="Historical plan")
 
     seed_subscription_plans(db)
     seed_subscription_plans(db)
 
-    active = (
-        db.query(SubscriptionPlan)
-        .filter(SubscriptionPlan.is_active.is_(True))
-        .all()
-    )
-    assert {plan.code: int(plan.price) for plan in active} == EXPECTED_PRICES
+    seeded = {
+        plan.code: plan
+        for plan in db.query(SubscriptionPlan).filter(
+            SubscriptionPlan.code.in_(EXPECTED_PRICES)
+        )
+    }
+    assert {code: int(plan.price) for code, plan in seeded.items()} == EXPECTED_PRICES
     assert db.query(SubscriptionPlan).filter_by(code="silver").count() == 1
+    # An admin-created plan is never archived or overwritten by seeding.
     db.refresh(legacy)
-    assert legacy.is_active is False
+    assert legacy.is_active is True
+    assert legacy.code is None
+    assert legacy.plan_name == "Historical plan"
 
 
 def test_catalog_repairs_a_behind_postgres_id_sequence(db):
@@ -102,6 +106,7 @@ def test_seed_preserves_admin_configured_premium_values_and_activation(db):
     seed_subscription_plans(db)
     premium = db.query(SubscriptionPlan).filter_by(code="premium_family").one()
     silver = db.query(SubscriptionPlan).filter_by(code="silver").one()
+    features_before = list(premium.features)
     premium.additional_visits = 2
     premium.max_family_members = 8
     silver.is_active = False
@@ -112,7 +117,8 @@ def test_seed_preserves_admin_configured_premium_values_and_activation(db):
     db.refresh(silver)
     assert premium.additional_visits == 2
     assert premium.max_family_members == 8
-    assert "configured" in " ".join(premium.features).lower()
+    # Seeding never rewrites an administrator-visible feature list.
+    assert premium.features == features_before
     assert silver.is_active is False
 
     premium.additional_visits = None
@@ -242,6 +248,7 @@ def test_family_member_limit_counts_primary_subscriber(client, db):
     plan = f.make_plan(db, visits_included=5, max_family_members=5)
     subscription = f.make_subscription(db, user, plan)
     subscription.entitlements_snapshot = {
+        "plan_type": "family",
         "max_family_members": 5,
         "max_adult_members": 2,
         "max_child_members": 3,
@@ -287,6 +294,7 @@ def test_duplicate_family_member_is_rejected(client, db):
     plan = f.make_plan(db, visits_included=5, max_family_members=5)
     subscription = f.make_subscription(db, user, plan)
     subscription.entitlements_snapshot = {
+        "plan_type": "family",
         "max_family_members": 5,
         "max_adult_members": 2,
         "max_child_members": 3,

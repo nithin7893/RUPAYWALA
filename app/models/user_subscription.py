@@ -2,6 +2,7 @@ import enum
 from datetime import date, datetime
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -42,6 +43,15 @@ class UserSubscription(Base):
     plan_id = Column(
         Integer, ForeignKey("subscription_plans.id", ondelete="RESTRICT"), nullable=False
     )
+    #: The immutable version this purchase was sold under. Existing rows may be
+    #: NULL until a lazy backfill associates them; their JSON snapshots remain
+    #: the authority for their terms.
+    plan_version_id = Column(
+        Integer,
+        ForeignKey("subscription_plan_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     plan_name_snapshot = Column(String(100), nullable=True)
     price_snapshot = Column(Numeric(10, 2), nullable=True)
     entitlements_snapshot = Column(JSON, nullable=True)
@@ -62,6 +72,7 @@ class UserSubscription(Base):
     # Visit credits for this subscription period.
     total_visits = Column(Integer, nullable=False, default=0, server_default="0")
     used_visits = Column(Integer, nullable=False, default=0, server_default="0")
+    unlimited_visits = Column(Boolean, nullable=False, default=False, server_default="false")
 
     number_of_policies = Column(Integer, default=0)
     number_of_persons = Column(Integer, default=0)
@@ -86,8 +97,15 @@ class UserSubscription(Base):
 
     # ---------------- visit accounting ----------------
     @property
-    def remaining_visits(self) -> int:
+    def remaining_visits(self) -> int | None:
+        """Remaining visits, or ``None`` for an explicitly unlimited plan."""
+        if self.unlimited_visits:
+            return None
         return max(0, (self.total_visits or 0) - (self.used_visits or 0))
+
+    def has_visit_available(self) -> bool:
+        remaining = self.remaining_visits
+        return remaining is None or remaining > 0
 
     def is_usable_on(self, on: date | None = None) -> bool:
         if self.status != SubscriptionStatus.active:
@@ -97,4 +115,4 @@ class UserSubscription(Base):
             return False
         if self.end_date and today > self.end_date:
             return False
-        return self.remaining_visits > 0
+        return self.has_visit_available()

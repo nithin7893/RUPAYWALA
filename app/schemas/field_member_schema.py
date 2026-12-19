@@ -145,6 +145,11 @@ class FieldMemberJobResponse(BaseModel):
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
+    scheduling_status: Optional[str] = None
+    scheduling_status_label: Optional[str] = None
+    confirmed_slot_start: Optional[datetime] = None
+    confirmed_slot_end: Optional[datetime] = None
+    scheduling_instructions: Optional[str] = None
 
 
 class FieldMemberStatsResponse(BaseModel):

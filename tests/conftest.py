@@ -108,6 +108,7 @@ def _test_dsn() -> str:
 # imported.  TESTING tells startup not to create tables or seed reference data:
 # this fixture owns those steps and would otherwise race with them.
 os.environ["DATABASE_URL"] = _test_dsn()
+os.environ["ENVIRONMENT"] = "test"
 os.environ["TESTING"] = "1"
 
 # Quotation signing is a dedicated cryptographic domain. The test process owns
